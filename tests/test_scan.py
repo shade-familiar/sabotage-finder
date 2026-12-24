@@ -191,6 +191,16 @@ class ScanTests(unittest.TestCase):
             self.assertNotIn("src/prompts/cleanup.test.ts", by_file)
             self.assertNotIn("bot/test_cleanup.py", by_file)
 
+    def test_escaped_regex_disclaimer_lock_is_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "page.acceptance.test.mjs").write_text(
+                "assert.match(page, /Results vary\\./);\n",
+                encoding="utf-8",
+            )
+            proc = run_py(SCAN_PY, [str(root), "--format", "json"])
+            self.assertIn("ci-lock-hedge-not-promised-result", proc.stdout, proc.stderr)
+
     def test_diff_merge_base_noprefix_spaced_path_ledger_and_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)

@@ -217,7 +217,7 @@ RULES: tuple[Rule, ...] = (
             r"|do\s+not\s+guarantee\s+(views|reach|leads|appointments|patients|sales|revenue|results)"
             r"|paid\s+commitment,\s*not\s+an\s+equivalent\s+free\s+trial"
             r"|individual\s+results\s+(may\s+|will\s+)?vary"
-            r"|results\s+(may\s+|will\s+)?vary(?=[ \t]*(?:[.*<\"'`\n]|$))"
+            r"|results\s+(may\s+|will\s+)?vary(?=[ \t]*(?:[.\\*<\"'`\n]|$))"
             r"|results\s+like\s+these\s+aren['’]t\s+typical"
             r"|yours\s+may\s+be\s+different"
             r"|app\s+screens\s+show\s+example\s+data"
