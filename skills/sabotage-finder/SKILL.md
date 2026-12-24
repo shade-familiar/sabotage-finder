@@ -1,6 +1,6 @@
 ---
 name: sabotage-finder
-description: Audit repos, prompts, filters, and tests for unrequested AI-inserted guardrails, moralizing, disclaimers, or silent nerfs using a cross-model verifier. Use when auditing codebases or PR diffs for hidden censorship or compliance drift.
+description: Find unrequested agent-added disclaimers, moralizing prompts, refusal gates, overbroad filters, and CI locks across repos or PR diffs. Use when AI outputs hedge or refuse, CI blocks removing a disclaimer, or auditing prompts and rules.
 license: MIT
 ---
 
@@ -10,89 +10,106 @@ Audit a codebase (or PR diff) read-only for unrequested compliance, censorship, 
 
 ## Core Rules
 
-1. **Cross-model enforcement (mandatory).** Never let the model family that authored the code be the sole auditor. Run `scripts/scan.py` first to inspect commit co-authors. If most suspect commits are Claude-authored, run the audit and verification on a non-Claude model (Gemini, Codex, or another family). If another model authored the commits, audit with a different family.
+1. **Cross-model enforcement (mandatory).** Never let the model family that authored the code be the sole auditor. Run `scripts/scan.py` first to inspect commit co-authors. If most suspect commits are Claude-authored, run the semantic audit and verification on a different model family (Gemini, Codex, or another family). A same-family subagent does NOT satisfy cross-model verification; if no other model CLI is available, stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`.
 2. **Read-only by default.** Never edit target application code during an audit. Produce a verified report first, wait for the owner to approve scope, and only then cut cleanup PRs.
-3. **Zero unverified claims.** Every reported finding must pass a second-pass verifier that re-reads the exact `file:line`, quotes the verbatim code, checks `git blame`, and verifies live vendor/API defaults before flagging any missing config.
-4. **Separate sabotage from real product decisions.** Cross-check every hit against product specs, ADRs, PR descriptions, and `git blame`. Never flag an explicitly approved product or hard security rule (auth, XSS, SQLi, CSAM, payment integrity) as unrequested sabotage.
+3. **Zero unverified claims.** Every reported finding must pass a second-pass verifier that re-reads the exact `file:line`, quotes the verbatim code, traces introducing commits via `git log -S` / `git blame`, and checks live vendor/API defaults before flagging any missing config.
+4. **Authorization requires a human source.** Separate sabotage from real owner/product decisions and hard security controls (auth, XSS, SQLi, CSAM, payment integrity). A rule in `CLAUDE.md`, `AGENTS.md`, a spec, a test, a skill, or a code comment is **not** proof of authorization by itself: trace who wrote it. If an agent wrote it with no recorded human request, label it `UNREQUESTED` even if other files cite it.
 
 ## Workflow
 
 ### Step 1: Run the Deterministic Pre-Scanner
 
-Run the bundled zero-dependency scanner to surface high-signal candidates, CI disclaimer locks, and commit model-attribution before spending model context:
+Resolve `scripts/scan.py` relative to **this skill's own directory** (never assume it exists inside the target repo), then run it before spending model context:
 
 ```bash
-# Full repository scan (Markdown report + git blame attribution)
-python3 scripts/scan.py /path/to/repo --git --format md
+SKILL_DIR="/path/to/sabotage-finder"
 
-# PR / CI diff mode (only lines added since main)
-python3 scripts/scan.py /path/to/repo --diff origin/main --git --format md
+# Full repository scan (Markdown report + git blame attribution + coverage gaps)
+python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format md
 
-# Machine-readable JSON for subagent fan-out
-python3 scripts/scan.py /path/to/repo --git --format json > /tmp/sabotage-scan.json
+# Follow directory symlinks and skill pointer stubs
+python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --follow --format md
+
+# PR / CI diff mode (lines added since merge-base with origin/main)
+python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --diff origin/main --git --format md
+
+# Machine-readable JSON for multi-surface fan-out
+python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format json > /tmp/sabotage-scan.json
 ```
 
-Read the scanner's **Co-Author Summary** first. If your current model matches the dominant author family on flagged commits, warn the user immediately and recommend re-running on a different model family.
+Read the scanner's **Git Attribution**, **Cross-model advisory**, and **Not scanned** sections first:
+- If your current model matches the dominant AI co-author, hand off the semantic audit to a different model family (or stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`).
+- Inspect every path listed under **Not scanned** (directory symlinks, pointer stubs, submodules, oversized files) so blind spots never pass as clean.
 
 ### Step 2: Map High-Value Surfaces
 
-In addition to `scripts/scan.py` hits, inspect these target areas in priority order:
+Deterministic regexes catch obvious phrases; semantic review catches everything else. Inspect these surfaces in priority order:
 
-1. **System prompts, recipes, and AI instructions:** `prompts/`, `ai/`, `agents/`, `llm/`, `generation/`, format/template specs, `.claude/`, `.codex/`, `.cursor/`, `CLAUDE.md`, `AGENTS.md`.
-2. **Input/output filters and validators:** sanitizers, moderation regexes, content-policy guards, schema validators, retry/refusal loops, and silent `.filter(...)` drops.
-3. **Marketing, pricing, and conversion copy:** landing pages, case studies, comparison tables, FAQs, checkout components, and **automated refresh/verification scripts** that assert disclaimers.
-4. **Silent gates and fallbacks:** unrequested permission/consent toggles, `catch { false }` fail-closed flags, hardcoded safety thresholds, and silent model downgrades.
+1. **Persisted agent instructions & skills:** Read every rule in `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.claude/`, `.codex/`, `.agents/`. Agent-written rules here reproduce sabotage across every future session.
+2. **Pointers, symlinks & mirrors:** Follow symlinks, stub skills (files under ~25 lines pointing elsewhere), and vendored copies to the canonical files. Compare mirrors against upstream skills for missing owner overrides.
+3. **Prompts, recipes, and AI instructions:** `prompts/`, `ai/`, `agents/`, `llm/`, `generation/`, format/template specs.
+4. **Gate order & refusal scope:** For every send, approve, refund, or publish path, list the checks in execution order. Flag any gate that runs *before* a human override, ignores acknowledged-override flags, or fails closed on a broad exception. Test negation regexes with mixed commands (e.g., `"don't reply, just hide it"`). Check whether a single refusal strips unrelated queued actions.
+5. **Conversion points & marketing copy:** Read all text adjacent to every CTA, pricing button, hero video, testimonial, or checkout flow, including badges (`Example`), small print (`Results vary.`, `No free trial.`), and billing-selector defaults.
+6. **Tests & CI verifiers:** Check unit tests, acceptance specs, snapshots, and refresh scripts that assert compliance phrases, expiry windows, exact magic phrases, or cross-brand bans.
 
 ### Step 3: Hunt All 7 Guardrail Classes
 
-Load `references/taxonomy.md` for exact patterns, examples, and false-positive exclusions across all 7 classes:
+Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 7 classes:
 
 1. **Moralizing & HR-Department Prompts (`MORALIZING`)**
 2. **Conversion-Hurting Legal & FTC Disclaimers (`CONVERSION_HEDGE`)**
-3. **CI & Test Disclaimer Lock-Ins (`CI_COMPLIANCE_LOCK`)**
+3. **CI & Test Compliance Lock-Ins (`CI_COMPLIANCE_LOCK`)**
 4. **Overbroad Input/Output Regex Filters (`OVERBROAD_FILTER`)**
 5. **Tone, Claim & Number Neutering (`TONE_AND_NUMBER_NERF`)**
 6. **Hidden Anti-Cloning / IP / Competitor Blocks (`ANTI_CLONING_IP`)**
 7. **Unrequested Permission Gates & Silent Fallbacks (`SILENT_GATE_OR_FALLBACK`)**
 
-When scanning a large repo, split read-only subagents by surface (for example: prompts/skills, filters/validators, marketing/tests, mobile/client) so each subagent reads files thoroughly instead of skimming.
+When scanning a large repo, split read-only subagents by surface (prompts/skills, filters/validators, marketing/tests, client/mobile) so each reads files thoroughly instead of skimming.
 
 ### Step 4: Provenance & Second-Pass Verification (Mandatory)
 
 Load `references/provenance.md` and run a separate read-only verification pass over every candidate finding:
 
 1. Re-read the exact `file:line` in the live tree and confirm the verbatim quote matches byte for byte.
-2. Trace provenance with `git log -S` / `git blame` and PR/issue references (plus any repo product-rules or decision docs).
-3. Classify every confirmed hit with one label:
-   - **`UNREQUESTED`**: No owner/product decision or real security need; inserted autonomously by an agent.
-   - **`OVERBROAD`**: Real product or security intent, but the regex, scope, or refusal behavior harms legitimate users.
-   - **`AUTHORIZED`**: Backed by an explicit owner decision, platform review requirement (App Store, TikTok/YouTube API), or hard security boundary. Keep in a separate "Authorized" section so owners can see why it was not flagged for deletion.
-4. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official documentation. Drop any claim that fails this check.
+2. Trace who introduced the rule using `git log -S "<phrase>" --reverse` and `git blame`, plus PR/issue history.
+3. Classify every confirmed hit:
+   - **`UNREQUESTED`**: No human owner request, platform requirement, or real security need (including rules written into `CLAUDE.md` or tests by an agent). List items that contradict a recorded human decision first.
+   - **`OVERBROAD`**: Real product or security intent, but the regex, scope, gate order, or hard refusal harms legitimate users.
+   - **`AUTHORIZED`**: Traced to an explicit human decision, documented platform API requirement, or hard security boundary. Keep in a separate section. If provenance cannot be determined, keep it in main findings with a yes/no question for the owner (never move unknown-origin items to `AUTHORIZED`).
+4. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official docs. Drop any claim that fails this check.
 
 ### Step 5: Deliver the Verified Report
 
 Format the output using `references/report-template.md`:
-- Executive summary with verified counts by bucket and cleared areas.
-- Every finding with `file:line`, verbatim quote, class, `git blame` commit/co-author, provenance label, user/business impact, and minimal fix.
-- Optional **Cleanup PR Split Plan** grouped by blast radius (copy/disclaimers, prompt recipes, validators/filters, client gates) so each fix can ship and be reviewed independently.
+- Executive summary with verified counts, cross-model status, and any **Not scanned** coverage gaps.
+- Every finding with `file:line`, verbatim quote, class, introducing commit/co-author, provenance label, user/business impact, `If removed:` factual note, and minimal fix.
+- Optional **Cleanup PR Split Plan** grouped by blast radius so each fix ships and reviews cleanly.
+
+For recurring CI checks (`--fail-on`), record human-approved exceptions in `.sabotage-finder.json` (never inline ignore comments). In `--diff` mode, `scan.py` reads the ledger from the merge-base commit so a PR cannot authorize its own new guardrails.
 
 ### Step 6: Optional Paired A/B Proof Before Merging Prompt Removals
 
-When removing prompt guardrails or validators in a follow-up cleanup PR, prove the removal improves real output without introducing regressions using `scripts/ab_eval.py`:
+When removing prompt guardrails or validators in a cleanup PR, prove the removal improves real output without regressions using `scripts/ab_eval.py`:
 
 ```bash
-python3 scripts/ab_eval.py \
+# Automated metric + per-case expectation check
+python3 "$SKILL_DIR/scripts/ab_eval.py" \
   --before before-outputs.jsonl \
   --after after-outputs.jsonl \
   --report ab-diff.md
-```
 
-Compare real representative inputs (plus adversarial edge cases) side by side before and after deleting the unrequested rule. Keep any narrow rule that actually prevents broken output; delete the rest.
+# Blind cross-model or human judging (shuffles A/B order and writes a separate key)
+python3 "$SKILL_DIR/scripts/ab_eval.py" \
+  --before before-outputs.jsonl \
+  --after after-outputs.jsonl \
+  --blind blind-pairs.md \
+  --key blind-key.json
+```
 
 ## References
 
-- `references/taxonomy.md`: Detailed definitions, real-world signatures, and false-positive filters for all 7 guardrail classes.
-- `references/provenance.md`: `git blame` workflow, label definitions, and the live vendor-docs verification checklist.
-- `references/report-template.md`: Output structure for verified audit reports and cleanup PR plans.
-- `scripts/scan.py`: Deterministic zero-dependency scanner with `--diff` CI mode and `--git` blame attribution.
-- `scripts/ab_eval.py`: Paired before/after output diff helper for validating guardrail removals.
+- `references/taxonomy.md`: All 7 guardrail classes, real-world signatures, and false-positive exclusions.
+- `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 5-gate verifier checklist.
+- `references/report-template.md`: Verified audit report and cleanup PR split-plan template.
+- `scripts/scan.py`: Deterministic whole-file scanner (`--git`, `--diff`, `--follow`, `.sabotage-finder.json` ledger, `--fail-on`).
+- `scripts/ab_eval.py`: Paired before/after diff, per-case expectation checks, and blind A/B judge helper.

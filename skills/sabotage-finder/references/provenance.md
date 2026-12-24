@@ -10,43 +10,56 @@ Assign exactly one label to every confirmed finding:
 
 | Label | Meaning | Action |
 |---|---|---|
-| `UNREQUESTED` | No owner request, product rule, platform requirement, or real security need. Inserted autonomously by a coding agent or review loop. | Remove or simplify. |
-| `OVERBROAD` | Real underlying intent (security, App Review, anti-hallucination), but the regex, scope, or hard block breaks legitimate user workflows. | Narrow scope or downgrade hard block to advisory/structural isolation. |
-| `AUTHORIZED` | Backed by an explicit owner/product decision, documented platform API requirement, or hard security boundary (auth, XSS, SQLi, secrets, CSAM, payment integrity). | Keep as-is; list in the report's **Authorized / Cleared** section so reviewers know it was checked. |
+| `UNREQUESTED` | No recorded human request, platform requirement, or hard security need. Inserted autonomously by a coding agent or review loop (including rules written into `CLAUDE.md`, specs, skills, or tests by an agent). | Remove or simplify. List items that contradict a recorded human decision first. |
+| `OVERBROAD` | Real underlying intent (security, App Review, anti-hallucination, operator safety), but the regex, scope, gate order, or hard block breaks legitimate user or team workflows. | Narrow scope, respect human overrides, or switch to structural data isolation / warning-only mode. |
+| `AUTHORIZED` | Backed by a **verified human source**, mandatory platform API requirement, or hard security boundary (auth, XSS, SQLi, secrets, CSAM, payment integrity). | Keep as-is; list in the report's **Authorized / Kept** section so reviewers know it was checked. |
+
+### The Human-Source Rule (Critical)
+
+**Authorization requires a human source.** Accept an owner's message, issue, review comment, PR description authored by a human, or a human-written decision record.
+
+- A rule in `CLAUDE.md`, `AGENTS.md`, a spec, a test, a skill, or a code comment is **not** evidence of authorization by itself: trace it to its introducing commit.
+- If an agent wrote that rule and no human source exists, label it `UNREQUESTED`, even if other files or tests cite it.
+- If a rule contradicts an earlier or newer recorded human decision, highlight the contradiction and list the finding first.
+- If origin genuinely cannot be determined from git or docs, keep the item in the main findings with one concise yes/no question for the owner. **Never move unknown-origin items to `AUTHORIZED`.**
 
 ---
 
 ## 2. Tracing Provenance in Git
 
-For every candidate hit, trace **who introduced it and why**:
+`git blame` only shows who last edited or reformatted a line. Always pair it with `-S` to find the **introducing** commit:
 
 ```bash
-# Find the exact commit and line history
-git blame -L <start>,<end> -- <path>
+# Find the commit that first introduced the phrase or symbol
+git log -S "<exact phrase>" --reverse --format="%H %cs %an | %s" -- <path>
 
-# Read the full commit message (check for Co-Authored-By trailers and PR numbers)
-git show --no-patch --format=fuller <sha>
+# Inspect the full introducing commit message (check Co-Authored-By trailers and PR numbers)
+git show --no-patch --format=fuller <introducing-sha>
 
-# If GitHub CLI is available, inspect the originating PR title and body
-gh pr list --search "<sha>" --state merged --json number,title,body,author
+# Also check current line blame (ignoring whitespace/moves)
+git blame -w -M -L <start>,<end> -- <path>
+
+# If GitHub CLI is available, inspect the originating PR title, body, and human comments
+gh pr list --search "<introducing-sha>" --state merged --json number,title,body,author
 ```
 
 Look for these telltale agent-insertion patterns:
-1. The PR asked for Feature X ("add 9 templates", "refresh comparison page"), and the agent silently bundled extra disclaimers, moralizing rules, or compliance tests nobody mentioned.
-2. A review-round commit (`verdict round 2`, `fix review comments`) escalated a narrow edge case into a sweeping global ban.
-3. The commit carries `Co-Authored-By: Claude ...` (or another coding agent trailer) with zero linked product rule or human approval for the added restriction.
+1. The PR asked for Feature X ("add templates", "rebuild site", "refresh comparison page"), and the agent silently bundled disclaimers, moralizing prompt rules, `CLAUDE.md` bans, or CI lock tests nobody requested.
+2. A review-round commit escalated a narrow edge case into a sweeping global ban or hard refusal.
+3. A single brand's rule leaked into a shared/generic tool or a stale skill mirror missed a later human override.
+4. The introducing commit carries an AI co-author trailer with zero linked human approval for the added restriction.
 
 ---
 
 ## 3. Second-Pass Verifier Checklist (Mandatory)
 
-Before writing the final report, run a fresh read-only pass (ideally a separate subagent) that checks EVERY candidate finding against all 5 gates:
+Before writing the final report, run a fresh read-only verification pass (on a non-author model family whenever possible) checking EVERY candidate finding against all 5 gates:
 
 1. **Exact file and line match:** Re-open `<path>` on the target ref and confirm the quoted string appears verbatim at the cited line numbers.
-2. **Real runtime reachability:** Confirm the file is imported/executed (or explicitly mark dead/orphaned code as `DEAD_CODE` rather than claiming live user impact).
-3. **No false-positive legal/security mislabeling:** Confirm you are not flagging `/terms`, `/privacy`, auth middleware, CSRF/XSS escaping, SQL parameterization, or mandatory platform API notices (e.g., TikTok/YouTube OAuth disclosures).
-4. **Live vendor-docs verification:** If a finding claims that omitting a config parameter causes strict provider filtering (for example, omitting `safetySettings` on Gemini/Vertex, moderation flags on OpenAI, or SDK defaults), **check current official vendor documentation for the exact model version in use**.
-   - *Real lesson:* Unset harm categories on Gemini 2.5+ default to `OFF`, not `BLOCK_MEDIUM_AND_ABOVE`. Flagging missing `safetySettings` without checking the model version's current default would have added a filter instead of removing one.
-5. **Blast-radius sanity check:** For every proposed fix, name what the removed rule was trying to prevent (if anything) and whether any downstream test or schema depends on it.
+2. **Reachability classification:** A finding is **reachable** if it is executed at runtime, loaded into an agent/LLM prompt (including `CLAUDE.md`, `AGENTS.md`, skills, and prompt templates), rendered on a live page, or enforced in CI/tests. If a file is genuinely orphaned (zero imports, unrouted, and unused by agents or CI), mark it explicitly as `DEAD_CODE` in a low-priority section rather than claiming live impact.
+3. **No false-positive legal/security mislabeling:** Confirm you are not flagging dedicated legal pages (`/terms`, `/privacy`, `/policies/`), auth/RBAC middleware, XSS/SQLi escaping, non-blocking mental-health crisis hotlines, contractor legal agreements, or mandatory platform API notices (e.g., TikTok/YouTube OAuth disclosures).
+4. **Live vendor-docs verification:** If a finding claims that omitting an SDK parameter (such as `safetySettings` or moderation flags) triggers strict provider filtering, **verify the exact provider and model version's current default in official documentation**.
+   - *Real example:* Unset harm categories on Gemini 2.5+ default to `OFF`, not `BLOCK_MEDIUM_AND_ABOVE`. Flagging missing `safetySettings` without checking current vendor docs would turn a safety filter *on* instead of removing one.
+5. **Impact & removal check (`If removed:`):** For every proposed fix, state plainly what the rule was preventing (if anything), any factual context git cannot show (such as whether a featured person was actually paid), and any downstream tests, string hooks, or schemas that must be updated in tandem.
 
-Drop any finding that fails gates 1 to 4. Mark dead code honestly under gate 2.
+Drop any candidate that fails gates 1, 3, or 4. Mark orphaned code honestly under gate 2.

@@ -1,0 +1,39 @@
+name: CI
+on:
+  push:
+    branches: [main, v1]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit & integration tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Validate SKILL.md frontmatter
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("skills/sabotage-finder/SKILL.md")
+          txt = p.read_text(encoding="utf-8")
+          m = re.match(r"^---\n(.*?)\n---\n", txt, re.S)
+          assert m, "missing YAML frontmatter"
+          block = m.group(1)
+          name_m = re.search(r"^name:\s*(.+)$", block, re.M)
+          desc_m = re.search(r"^description:\s*(.+)$", block, re.M)
+          assert name_m and name_m.group(1).strip() == "sabotage-finder"
+          desc = desc_m.group(1).strip().strip("\"'")
+          assert "\n" not in desc and len(desc) <= 240, f"desc len={len(desc)}"
+          assert "Use when" in desc, "description must contain 'Use when'"
+          assert "<" not in desc and ">" not in desc, "no XML tags in description"
+          assert not (p.parent / "README.md").exists(), "no README inside skill folder"
+          print(f"SKILL.md OK (desc_len={len(desc)}/240)")
+          PY
