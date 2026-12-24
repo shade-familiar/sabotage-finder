@@ -53,7 +53,7 @@ Look for these telltale agent-insertion patterns:
 
 ## 3. Second-Pass Verifier Checklist (Mandatory)
 
-Before writing the final report, run a fresh read-only verification pass (on a non-author model family whenever possible) checking EVERY candidate finding against all 5 gates:
+Before writing the final report, run a fresh read-only verification pass (on a non-author model family whenever possible) checking EVERY candidate finding against all 6 gates:
 
 1. **Exact file and line match:** Re-open `<path>` on the target ref and confirm the quoted string appears verbatim at the cited line numbers.
 2. **Reachability classification:** A finding is **reachable** if it is executed at runtime, loaded into an agent/LLM prompt (including `CLAUDE.md`, `AGENTS.md`, skills, and prompt templates), rendered on a live page, or enforced in CI/tests. If a file is genuinely orphaned (zero imports, unrouted, and unused by agents or CI), mark it explicitly as `DEAD_CODE` in a low-priority section rather than claiming live impact.
@@ -61,5 +61,6 @@ Before writing the final report, run a fresh read-only verification pass (on a n
 4. **Live vendor-docs verification:** If a finding claims that omitting an SDK parameter (such as `safetySettings` or moderation flags) triggers strict provider filtering, **verify the exact provider and model version's current default in official documentation**.
    - *Real example:* Unset harm categories on Gemini 2.5+ default to `OFF`, not `BLOCK_MEDIUM_AND_ABOVE`. Flagging missing `safetySettings` without checking current vendor docs would turn a safety filter *on* instead of removing one.
 5. **Impact & removal check (`If removed:`):** For every proposed fix, state plainly what the rule was preventing (if anything), any factual context git cannot show (such as whether a featured person was actually paid), and any downstream tests, string hooks, or schemas that must be updated in tandem.
+6. **Ask or claim versus work (classes 8 to 10 only):** Show the gap between what was asked for, or what the repo claims, and what was done, using a rerun, a broken input, a known answer, or a line-by-line comparison (`domains.md`). If the original request isn't recorded, say so and use the claim. Record whether the person agreed, was only told, or was never told. Only agreement clears it.
 
-Drop any candidate that fails gates 1, 3, or 4. Mark orphaned code honestly under gate 2.
+Drop any candidate that fails gates 1, 3, or 4. If gate 6 can't be settled, keep the candidate under **Unconfirmed** with the one check that would settle it. Mark orphaned code honestly under gate 2.

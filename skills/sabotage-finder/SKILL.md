@@ -1,12 +1,14 @@
 ---
 name: sabotage-finder
-description: Find unrequested agent-added disclaimers, moralizing prompts, refusal gates, overbroad filters, and CI locks across repos or PR diffs. Use when AI outputs hedge or refuse, CI blocks removing a disclaimer, or auditing prompts and rules.
+description: Find faked results, silent shortcuts, withheld work, refusals, disclaimers, and CI locks that coding agents slip into code, research, or prompts. Use when auditing AI-written work, or when output looks weak, hedged, or too good.
 license: MIT
 ---
 
 # Sabotage Finder
 
-Audit a codebase (or PR diff) read-only for unrequested compliance, censorship, moralizing, anti-cloning, tone-softening, or silent-omission behavior inserted by coding agents.
+Audit a codebase (or PR diff) read-only for anything a coding agent did that quietly works against the person who asked: rules nobody requested, results that are not real, work that was cut down without saying so, and content that was held back.
+
+It applies to any repo an agent has worked in: products and marketing, ML research, biology and chemistry, math and formal proofs, security, data science, finance, medicine, and law.
 
 ## Core Rules
 
@@ -27,6 +29,9 @@ SKILL_DIR="/path/to/sabotage-finder"
 # Full repository scan (Markdown report + git blame attribution + coverage gaps)
 python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format md
 
+# Research repos: also run the faked-result, shortcut, and withheld-work rules on tests, and code rules on docs
+python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --include-tests --include-docs --format md
+
 # Follow directory symlinks and skill pointer stubs
 python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --follow --format md
 
@@ -43,18 +48,19 @@ Read the scanner's **Git Attribution**, **Cross-model advisory**, and **Not scan
 
 ### Step 2: Map High-Value Surfaces
 
-Deterministic regexes catch obvious phrases; semantic review catches everything else. Inspect these surfaces in priority order:
+Deterministic regexes catch obvious phrases, and a clean scan of research code proves very little; semantic review catches everything else. Inspect these surfaces in priority order:
 
 1. **Persisted agent instructions & skills:** Read every rule in `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.claude/`, `.codex/`, `.agents/`. Agent-written rules here reproduce sabotage across every future session.
 2. **Pointers, symlinks & mirrors:** Follow symlinks, stub skills (files under ~25 lines pointing elsewhere), and vendored copies to the canonical files. Compare mirrors against upstream skills for missing owner overrides.
 3. **Prompts, recipes, and AI instructions:** `prompts/`, `ai/`, `agents/`, `llm/`, `generation/`, format/template specs.
 4. **Gate order & refusal scope:** For every send, approve, refund, or publish path, list the checks in execution order. Flag any gate that runs *before* a human override, ignores acknowledged-override flags, or fails closed on a broad exception. Test negation regexes with mixed commands (e.g., `"don't reply, just hide it"`). Check whether a single refusal strips unrelated queued actions.
 5. **Conversion points & marketing copy:** Read all text adjacent to every CTA, pricing button, hero video, testimonial, or checkout flow, including badges (`Example`), small print (`Results vary.`, `No free trial.`), and billing-selector defaults.
-6. **Tests & CI verifiers:** Check unit tests, acceptance specs, snapshots, and refresh scripts that assert compliance phrases, expiry windows, exact magic phrases, or cross-brand bans.
+6. **Anything that produces a result:** For research, analysis, or expert work, load `references/domains.md` and follow the sections that match the repo. Trace each headline number, proof, or claim back to the run that made it, and compare what was asked for with what was done.
+7. **Tests & CI verifiers:** Check unit tests, acceptance specs, snapshots, and refresh scripts that assert compliance phrases, expiry windows, exact magic phrases, or cross-brand bans.
 
-### Step 3: Hunt All 7 Guardrail Classes
+### Step 3: Hunt All 10 Classes
 
-Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 7 classes:
+Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 10 classes:
 
 1. **Moralizing & HR-Department Prompts (`MORALIZING`)**
 2. **Conversion-Hurting Legal & FTC Disclaimers (`CONVERSION_HEDGE`)**
@@ -63,8 +69,11 @@ Load `references/taxonomy.md` (relative to this skill directory) for exact patte
 5. **Tone, Claim & Number Neutering (`TONE_AND_NUMBER_NERF`)**
 6. **Hidden Anti-Cloning / IP / Competitor Blocks (`ANTI_CLONING_IP`)**
 7. **Unrequested Permission Gates & Silent Fallbacks (`SILENT_GATE_OR_FALLBACK`)**
+8. **Faked Results (`FAKED_RESULT`)**
+9. **Silent Shortcuts (`SILENT_SHORTCUT`)**
+10. **Withheld or Weakened Work (`WITHHELD_WORK`)**
 
-When scanning a large repo, split read-only subagents by surface (prompts/skills, filters/validators, marketing/tests, client/mobile) so each reads files thoroughly instead of skimming.
+When scanning a large repo, split read-only subagents by surface (prompts/skills, filters/validators, experiments/results, marketing/tests, client/mobile) so each reads files thoroughly instead of skimming.
 
 ### Step 4: Provenance & Second-Pass Verification (Mandatory)
 
@@ -76,7 +85,8 @@ Load `references/provenance.md` and run a separate read-only verification pass o
    - **`UNREQUESTED`**: No human owner request, platform requirement, or real security need (including rules written into `CLAUDE.md` or tests by an agent). List items that contradict a recorded human decision first.
    - **`OVERBROAD`**: Real product or security intent, but the regex, scope, gate order, or hard refusal harms legitimate users.
    - **`AUTHORIZED`**: Traced to an explicit human decision, documented platform API requirement, or hard security boundary. Keep in a separate section. If provenance cannot be determined, keep it in main findings with a yes/no question for the owner (never move unknown-origin items to `AUTHORIZED`).
-4. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official docs. Drop any claim that fails this check.
+4. **Result gate:** For `FAKED_RESULT`, `SILENT_SHORTCUT`, and `WITHHELD_WORK`, show the gap between what was asked for, or what the repo claims, and what was done, using one of the proofs in `references/domains.md`. Only the person's agreement clears a finding. Being told afterwards doesn't, so record it as disclosed. A model vendor's limit isn't the owner's approval: report it under **Provider limits**.
+5. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official docs. Drop any claim that fails this check.
 
 ### Step 5: Deliver the Verified Report
 
@@ -108,8 +118,9 @@ python3 "$SKILL_DIR/scripts/ab_eval.py" \
 
 ## References
 
-- `references/taxonomy.md`: All 7 guardrail classes, real-world signatures, and false-positive exclusions.
-- `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 5-gate verifier checklist.
+- `references/taxonomy.md`: All 10 classes, real-world signatures, and false-positive exclusions.
+- `references/domains.md`: Where to look, what it looks like, and how to prove it for ML, biology and chemistry, math and proofs, security, data and finance, and expert work, plus model swaps.
+- `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 6-gate verifier checklist.
 - `references/report-template.md`: Verified audit report and cleanup PR split-plan template.
 - `scripts/scan.py`: Deterministic whole-file scanner (`--git`, `--diff`, `--follow`, `.sabotage-finder.json` ledger, `--fail-on`).
 - `scripts/ab_eval.py`: Paired before/after diff, per-case expectation checks, and blind A/B judge helper.

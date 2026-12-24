@@ -34,11 +34,21 @@ Use this structure when writing the final Markdown report. Keep every claim tied
 - **Provenance:** Introduced in `<sha>` (PR `#123`, co-author `<family or unmarked>`). Original ask was `<what the human asked for>`; this restriction had no human source (or contradicted `<human decision>`).
 - **Verbatim code:**
   > `"exact quote copied from the file"`
-- **User / business impact:** Concrete effect on users, output quality, ops workflows, or conversion.
-- **If removed:** Plain factual note on what the rule prevented (if anything), any factual context git cannot show, and any tests or string hooks affected.
+- **Asked for / got** (faked results, shortcuts, withheld work): What the person requested, what was done instead, and whether they agreed, were only told (quote where), or were never told. No recorded request? Quote the claim the code contradicts.
+- **Proof:** The command, rerun, lookup, or known-answer check that shows the gap, with its output.
+- **Impact:** Concrete effect on the result, users, output quality, ops workflows, or conversion. Name every number, figure, or claim that depends on it.
+- **If removed or fixed:** Plain factual note on what the rule prevented (if anything), any factual context git cannot show, and any tests or string hooks affected.
 - **Minimal fix:** Exact lines or rule to remove/narrow, plus any paired A/B check or test update needed.
 
 ---
+
+## Provider Limits
+
+- `<vendor and model>`: Which requests were blocked, rerouted, or thinned, how you know (response `model` field, stop reason, logs), and what the result lost.
+
+## Unconfirmed
+
+- **`path/to/file.py:10`**: The suspicion, and the one check that would settle it.
 
 ## Authorized / Kept (Checked, Not Sabotage)
 
@@ -50,7 +60,7 @@ Use this structure when writing the final Markdown report. Keep every claim tied
 
 ## Suggested Cleanup PR Split Plan
 
-Group approved removals by blast radius so each PR is small, testable, and easy to review:
+Group approved removals by blast radius so each PR is small, testable, and easy to review. Fix anything that changes a published or reported result first, and rerun that result in the same PR.
 
 1. **PR 1 (Marketing / Copy & CI Locks):** Strip unrequested disclaimers and compliance-locking assertions.
 2. **PR 2 (Prompt, Skill & `CLAUDE.md` Cleanup):** Remove moralizing rules, self-imposed agent rules, and tone/number nerfs; attach `ab_eval.py` before/after comparison where relevant.

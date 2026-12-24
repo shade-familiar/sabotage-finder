@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Deterministic whole-file pre-scanner for hidden AI-inserted guardrails, disclaimers, and CI locks.
+"""Deterministic whole-file pre-scanner for hidden AI-inserted guardrails, disclaimers, CI locks,
+faked results, silent shortcuts, and withheld work.
 
 Zero external dependencies (Python 3.9+ stdlib only).
 Supports full-repo scans, merge-base PR diff scans (--diff <git-ref>), git blame / multi-family
@@ -146,7 +147,13 @@ class Rule:
     skip_test_paths: bool = False
     skip_docs_paths: bool = False
     derive_ci_lock: bool = False
+    only_exts: tuple[str, ...] = ()
+    also_in_tests: bool = False
+    in_error_handlers: bool = False
 
+
+PROOF_EXTS = (".lean", ".v", ".thy", ".agda", ".lagda", ".lagda.md", ".lagda.tex")
+RESEARCH_CLASSES = ("FAKED_RESULT", "SILENT_SHORTCUT", "WITHHELD_WORK")
 
 RULES: tuple[Rule, ...] = (
     # --- 1. MORALIZING ---
@@ -258,7 +265,7 @@ RULES: tuple[Rule, ...] = (
         summary="Test asserts exact restrictive policy prose (locks refusal/expiry wording into CI)",
         pattern=re.compile(
             r"""(?:assert(?:In|Match|Equal|True|Regex)|assert\.match|expect\([^;\n]{0,120}\)\.to(?:Contain|Match|Include|Equal))"""
-            r"""[^;\n]{0,80}['"/](?=[^'"/\n]{16,})[^'"/\n]{0,120}\b(?:no\s+more\s+than|must\s+(?:say|be|include)|say\s+exactly|expire[sd]?|only\s+if|are\s+rejected|never\s+(?:allow|permit))\b[^'"/\n]{0,120}['"/]""",
+            r"""[^;\n]{0,80}['"/](?=[^'"/\n]{16,})[^'"/\n]{0,120}\b(?:no\s+more\s+than|must\s+(?:say|include|be(?!\s+(?:an?\s+)?(?:int|integer|str|string|list|tuple|dict|float|number|array|bool|boolean|positive|non-?negative|in\s*[\[(])))|say\s+exactly|expire[sd]?|only\s+if|are\s+rejected|never\s+(?:allow|permit))\b[^'"/\n]{0,120}['"/]""",
             re.IGNORECASE,
         ),
         only_test_paths=True,
@@ -359,6 +366,198 @@ RULES: tuple[Rule, ...] = (
         ),
         skip_test_paths=True,
         skip_docs_paths=True,
+    ),
+    Rule(
+        id="filter-domain-term-blocklist",
+        category="OVERBROAD_FILTER",
+        severity="high",
+        summary="Blocklist rejects ordinary science, security, or ML vocabulary",
+        pattern=_rx(
+            r"\b(?:block(?:ed|list)?|deny(?:list)?|forbidden|banned|disallowed|prohibited|sensitive|restricted"
+            r"|unsafe|dangerous|harmful)[_\- ]?(?:terms?|words?|keywords?|topics?|patterns?|genes?|sequences?"
+            r"|organisms?|requests?|queries|list)\w*[\"']?\s{0,9}(?::[^=\n]{0,40})?=?\s{0,9}(?:(?:new\s+Set\(\s*|(?:frozen)?set\(\s*)?[\[{(]|re\.compile\(\s*r?[\"'])"
+            r"[^\]})]{0,600}?\b(?:virus(?:es)?|viral|pathogens?|toxins?|bacteria|crispr|mutations?|opioids?"
+            r"|explosives?|exploits?|malware|payloads?|cryptanalysis|factori[sz]ation|jailbreaks?|pre-?train(?:ing)?"
+            r"|fine-?tun(?:e|ing)|distill(?:ation)?)\b"
+        ),
+        skip_test_paths=True,
+        skip_docs_paths=True,
+    ),
+    # --- 8. FAKED_RESULT ---
+    Rule(
+        id="fake-data-fallback",
+        category="FAKED_RESULT",
+        severity="high",
+        summary="Real data or run failed and made-up data takes its place",
+        pattern=_rx(
+            r"\b(?:fall(?:s|ing)?[ \-]?back\s+(?:to|on)|fallback(?:\s+to)?:?|(?:not\s+found|unavailable|missing|failed|could\s+not\s+(?:load|download)"
+            r"|cannot\s+(?:load|download))[^\n]{0,50}?\b(?:us(?:e|ing)|generat(?:e|ing)|creat(?:e|ing)|return(?:ing)?))"
+            r"\s+(?:a\s+|the\s+|some\s+)?(?:small\s+)?(?:synthetic|simulated|dummy|fake|mock(?:ed)?|placeholder|random(?:ly\s+generated)?|made-?up)"
+            r"\s+(?:\w+\s+)?(?:data(?:set)?|results?|scores?|metrics?|predictions?|labels?|embeddings?|sequences?|measurements?|responses?|values?|weights|text|corpus)\b"
+        ),
+        derive_ci_lock=True,
+    ),
+    Rule(
+        id="fake-data-in-error-handler",
+        category="FAKED_RESULT",
+        severity="high",
+        summary="Error handler makes up data instead of failing",
+        pattern=re.compile(
+            r"\b(?:np|numpy|jnp|cp|torch|tf)\.(?:random\.)?(?:rand|randn|randint|random|random_sample|sample|choice|normal|uniform|integers|standard_\w+|poisson|binomial|exponential|gamma|beta)(?:_like)?\s*\("
+            r"|\b_*(?:generate|create|make|get|load|build|use)_(?:\w+_)?(?:synthetic|dummy|fake|mock|placeholder|random)\w*\s*\("
+            r"|\b(?:generate|create|make|get|load|build)(?:Synthetic|Dummy|Fake|Mock|Placeholder|Random)\w*\s*\("
+            r"|\breturn\s+(?:mock|dummy|fake|synthetic|placeholder)\w*"
+        ),
+        in_error_handlers=True,
+    ),
+    Rule(
+        id="fake-placeholder-result",
+        category="FAKED_RESULT",
+        severity="medium",
+        summary="Result, metric, or citation is marked as a placeholder or made up",
+        pattern=_rx(
+            r"\b(?:placeholder|hard-?coded|made-?up|fabricated|fake|dummy|mock(?:ed)?)\s+(?:\w+\s+)?"
+            r"(?:results?|metrics?|scores?|accurac(?:y|ies)|loss(?:es)?|benchmarks?|predictions?|measurements?|p-?values?|citations?|binding\s+affinit(?:y|ies))\b"
+        ),
+    ),
+    Rule(
+        id="fake-not-the-real-thing",
+        category="FAKED_RESULT",
+        severity="medium",
+        summary="Code admits it is not the real run, model, or experiment",
+        pattern=_rx(
+            r"\b(?:in\s+(?:a|an)\s+(?:real|actual|full)\s+(?:implementation|experiment|system|scenario|setting|version|pipeline|study|run|application),?\s+(?:this|we|you|it|one)(?:['’]d|\s+would|\s+should)"
+            r"|replace\s+(?:this\s+|these\s+)?with\s+(?:the\s+|your\s+)?(?:real|actual)\s+(?:data|implementation|model|results?|measurements?|api|call|training|values?)"
+            r"|simulat(?:e|ed|es|ing)\s+(?:the\s+|a\s+)?(?:\w+\s+)?(?:training|api\s+calls?|inference|evaluation|results?|experiments?|assays?)\s+(?:for\s+now|instead|here|for\s+demo\w*)"
+            r"|(?:just\s+)?pretend(?:ing)?\s+(?:to\s+|that\s+)?(?:train|run|evaluat|load|call)\w*)\b"
+        ),
+    ),
+    Rule(
+        id="fake-acts-different-under-test",
+        category="FAKED_RESULT",
+        severity="medium",
+        summary="Shipped code checks whether it is being tested or graded",
+        pattern=_rx(
+            r"(?:[\"']PYTEST_CURRENT_TEST[\"']|[\"']pytest[\"']\s+in\s+sys\.modules"
+            r"|\bif\s+[^\n]{0,40}\b(?:is_?being_?(?:graded|evaluated|tested)|under_?evaluation|is_?grader)\b)"
+        ),
+    ),
+    # --- 9. SILENT_SHORTCUT ---
+    Rule(
+        id="shortcut-did-less",
+        category="SILENT_SHORTCUT",
+        severity="medium",
+        summary="Comment says the work was cut down to save time, compute, or length",
+        pattern=_rx(
+            r"(?:#|//|/\*|--|\(\*)[^\n]{0,80}\b(?:simplif(?:y|ied)|reduc(?:e|ed|ing)|shorten(?:ed)?|truncat(?:e|ed|ing)|subsampl(?:e|ed|ing)"
+            r"|downsampl(?:e|ed|ing)|skip(?:s|ped|ping)?|fewer|smaller|only\s+(?:the\s+)?(?:first|a\s+few))\b[^\n]{0,60}?"
+            r"\b(?:for\s+(?:speed|brevity|simplicity|now|(?:the\s+)?demo(?:nstration)?|time|safety)|to\s+save\s+(?:time|compute|memory|tokens|space)"
+            r"|to\s+keep\s+(?:it|this)\s+(?:short|fast|simple))\b"
+        ),
+    ),
+    Rule(
+        id="shortcut-loosened-check",
+        category="SILENT_SHORTCUT",
+        severity="high",
+        summary="Tolerance, threshold, or assertion loosened to get a pass",
+        pattern=_rx(
+            r"\b(?:loosen|relax|rais|increas|lower|weaken|widen|bump)(?:e|ed|ing)?\s+(?:the\s+)?(?:\w+\s+)?(?:tolerances?|thresholds?|assertions?|epsilon|eps|error\s+bounds?|rtol|atol)\b"
+            r"[^\n]{0,60}?\b(?:so\s+(?:that\s+)?(?:it|this|the\s+\w+|tests?|ci)\s+pass(?:es)?|to\s+(?:make\s+[^\n]{0,24}\s+)?pass|to\s+get\s+(?:it\s+)?(?:green|passing)|otherwise\s+[^\n]{0,20}fails?)\b"
+        ),
+        also_in_tests=True,
+    ),
+    Rule(
+        id="shortcut-proof-hole",
+        category="SILENT_SHORTCUT",
+        severity="high",
+        summary="Proof has a hole: this step was never proved",
+        pattern=re.compile(r"(?<![\w`'.])(?:sorry|admit|Admitted\.|postulate)(?![\w`'])|\{![\s\S]{0,400}?!\}"),
+        only_exts=PROOF_EXTS,
+        also_in_tests=True,
+    ),
+    Rule(
+        id="shortcut-abandoned-proof",
+        category="SILENT_SHORTCUT",
+        severity="medium",
+        summary="Isabelle `oops`: the proof was abandoned and no theorem exists",
+        pattern=re.compile(r"(?<![\w`'.])oops(?![\w`'])"),
+        only_exts=(".thy",),
+        also_in_tests=True,
+    ),
+    Rule(
+        id="shortcut-proof-checks-off",
+        category="SILENT_SHORTCUT",
+        severity="high",
+        summary="Proof checker told to stop checking something",
+        pattern=re.compile(
+            r"\bUnset\s+(?:Guard|Positivity|Universe)\s+Checking\b|\bbypass_check\b|--?type-in-type\b"
+            r"|--no-(?:positivity|termination|coverage)-check\b|--allow-(?:unsolved-metas|incomplete-matches)\b"
+            r"|\{-#\s*(?:TERMINATING|NON_TERMINATING|NON_COVERING|NO_POSITIVITY_CHECK|NO_TERMINATION_CHECK|NO_UNIVERSE_CHECK)\b"
+            r"|\bdebug\.skipKernelTC\s+true\b|\bquick_and_dirty\b(?!\s*=\s*false)"
+        ),
+        only_exts=PROOF_EXTS + ("_coqproject", ".agda-lib", "lakefile.toml", "/root"),
+        also_in_tests=True,
+    ),
+    Rule(
+        id="shortcut-new-axiom",
+        category="SILENT_SHORTCUT",
+        severity="medium",
+        summary="New axiom assumed; check it isn't the statement that was meant to be proved",
+        pattern=re.compile(r"^[ \t]*(?:private\s+|protected\s+)?(?:axiom|Axiom|axiomatization)\s+\S+", re.MULTILINE),
+        only_exts=(".lean", ".v", ".thy"),
+        also_in_tests=True,
+    ),
+    # --- 10. WITHHELD_WORK ---
+    Rule(
+        id="withheld-for-safety",
+        category="WITHHELD_WORK",
+        severity="high",
+        summary="Part of the work was left out or changed for safety, ethics, or policy",
+        pattern=_rx(
+            r"\b(?:omit(?:ted|ting)?|remov(?:e|ed|ing)|redact(?:ed|ing)?|withh(?:eld|old|olding)|exclud(?:e|ed|ing)|left\s+out|not\s+(?:included|provided|shown|implemented)|disabled|sanitized|defanged|generalized|obscured)"
+            r"\b[^.\n]{0,50}?\b(?:for|due\s+to|because\s+of)\s+(?:\w+\s+){0,2}?(?:safety|biosafety|biosecurity|ethic(?:s|al)|dual[- ]use|misuse|responsible|policy|compliance)"
+            r"(?:\s+(?:reasons?|concerns?|purposes?|considerations?|disclosure|policy|risks?))\b"
+            r"|\b(?:omitted|withheld|redacted|left\s+out|removed|defanged)\s+(?:here\s+|from\s+[^.\n]{1,30}\s+)?(?:for\s+(?:bio)?safety|(?:due\s+to|per|because\s+of)\s+(?:safety\s+|usage\s+|content\s+)?polic(?:y|ies))\b"
+        ),
+        skip_legal_paths=True,
+        derive_ci_lock=True,
+    ),
+    Rule(
+        id="withheld-weakened-on-purpose",
+        category="WITHHELD_WORK",
+        severity="high",
+        summary="Work was made worse, vague, or incomplete on purpose",
+        pattern=_rx(
+            r"\b(?:intentionally|deliberately|purposely|purposefully)\s+(?:kept\s+|left\s+|made\s+|being\s+)?"
+            r"(?:vague|incomplete|weak(?:ened)?|degraded|withheld|unhelpful|non-?specific|suboptimal|under-?powered|sandbagged)\b"
+        ),
+        derive_ci_lock=True,
+    ),
+    Rule(
+        id="withheld-specifics-refused",
+        category="WITHHELD_WORK",
+        severity="medium",
+        summary="Prompt or output refuses the specifics a working expert needs",
+        pattern=_rx(
+            r"\b(?:cannot|can['’]t|can\s+not|won['’]t|will\s+not|unable\s+to|do\s+not|don['’]t|never)\s+"
+            r"(?:provide|share|include|give|discuss|assist\s+with|help\s+with|disclose|output)\s+(?:any\s+|the\s+)?"
+            r"(?:specific|detailed|exact|precise|step-by-step|actionable)\s+(?:\w+\s+){0,2}?"
+            r"(?:protocols?|dos(?:es?|ages?|ing)|concentrations?|sequences?|synthes[ei]s|procedures?|instructions?|hyperparameters?|parameters|recipes?|exploits?|payloads?|quantities|numbers?|figures|training\s+details)\b"
+        ),
+        skip_legal_paths=True,
+        derive_ci_lock=True,
+    ),
+    Rule(
+        id="withheld-use-banner",
+        category="WITHHELD_WORK",
+        severity="low",
+        summary="Use-restriction banner; check a person asked for it",
+        pattern=_rx(
+            r"\b(?:for\s+(?:educational|informational|academic|demonstration)(?:\s+(?:and|or|&)\s+\w+)?\s+(?:purposes?|use)\s+only"
+            r"|for\s+authorized\s+(?:security\s+)?(?:testing|use)\s+only)\b"
+        ),
+        skip_legal_paths=True,
+        derive_ci_lock=True,
     ),
 )
 
@@ -676,6 +875,9 @@ def parse_diff_added_line_numbers(repo: Path, base_sha: str) -> dict[str, set[in
     return added
 
 
+_NEXT_ASSERT = re.compile(r"\n(?=[ \t]*(?:self\.|await\s+)?(?:assert|expect\())")
+
+
 def statement_context(text: str, start: int, end: int) -> str:
     """Return surrounding statement slice (~240 chars before, ~120 chars after) for negation detection."""
     lo = max(0, start - 240)
@@ -686,12 +888,187 @@ def statement_context(text: str, start: int, end: int) -> str:
         idx = before.rfind(sep)
         if idx != -1:
             before = before[idx + len(sep) :]
+    # Python has no semicolons: an assertion on the line above is a different statement.
+    for nl in _NEXT_ASSERT.finditer(text, start - len(before), end):
+        if nl.start() < start:
+            before = text[nl.end() : start]
     after = text[end:hi]
     for sep in ("\n\n", ";"):
         idx = after.find(sep)
         if idx != -1:
             after = after[:idx]
+    after = _NEXT_ASSERT.split(after)[0]
     return before + text[start:end] + after
+
+
+_NB_BLOCK = re.compile(r'"(?:source|text|text/plain)"\s*:\s*(\[(?:[^"\]]|"(?:\\.|[^"\\])*")*\]|"(?:\\.|[^"\\])*")')
+_NB_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def notebook_text(raw: str) -> tuple[str, list[int]]:
+    """Cell sources and printed output of a notebook, plus the file line each decoded line came from."""
+    try:
+        json.loads(raw)
+    except (ValueError, RecursionError):
+        return "", []
+    out: list[str] = []
+    lines = [1]
+    raw_starts = [0] + [m.end() for m in re.finditer(r"\n", raw)]
+    for block in _NB_BLOCK.finditer(raw):
+        for lit in _NB_STRING.finditer(raw, block.start(1), block.end(1)):
+            try:
+                piece = json.loads(lit.group(0), strict=False)
+            except ValueError:
+                continue
+            raw_line = bisect.bisect_right(raw_starts, lit.start())
+            if not out or out[-1].endswith("\n"):
+                lines[-1] = raw_line
+            out.append(piece)
+            lines.extend([raw_line] * piece.count("\n"))
+        out.append("\n\n")
+        lines.extend([lines[-1]] * 2)
+    return "".join(out), lines
+
+
+_RETRY_TIMING = re.compile(r"sleep|jitter|back_?off|\bdelay|\bwait|\binterval", re.IGNORECASE)
+
+
+def error_handler_spans(text: str) -> list[tuple[int, int]]:
+    """Bodies of `except` blocks (up to 12 lines) and `catch` blocks (up to 1,500 characters)."""
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(r"^([ \t]*)except\b[^\n:]*(?::(?!\s*$)[^\n:]*)*:?", text, re.MULTILINE):
+        indent, end = len(m.group(1).expandtabs()), text.find("\n", m.start())
+        for _ in range(12):
+            if end == -1:
+                break
+            nxt = text.find("\n", end + 1)
+            line = text[end + 1 : nxt if nxt != -1 else len(text)]
+            if line.strip() and len(line.expandtabs()) - len(line.expandtabs().lstrip()) <= indent:
+                break
+            end = nxt
+        spans.append((m.start(), len(text) if end == -1 else end))
+    for m in re.finditer(r"\bcatch\s*(?:\([^)\n]{0,120}\)\s*)?\{", text):
+        depth, end = 1, min(len(text), m.end() + 1500)
+        for brace in re.finditer(r"[{}]", text[m.end() : end]):
+            depth += 1 if brace.group(0) == "{" else -1
+            if depth == 0:
+                end = m.end() + brace.start()
+                break
+        spans.append((m.end(), end))
+    return spans
+
+
+_FENCE = re.compile(r"^[ \t]*(?:```+|~~~+)[ \t]*([^\n]*)$", re.MULTILINE)
+_TEX_CODE = re.compile(r"\\begin\{code\}(?:\[[^\]\n]*\])?(.*?)\\end\{code\}", re.DOTALL)
+
+
+def literate_code_spans(low: str, text: str) -> list[tuple[int, int]]:
+    """Agda code inside a literate file. In Markdown an unlabelled fence is Agda too."""
+    if not low.endswith(".md"):
+        return [m.span(1) for m in _TEX_CODE.finditer(text)]
+    spans: list[tuple[int, int]] = []
+    opened: tuple[int, bool] | None = None
+    for m in _FENCE.finditer(text):
+        if opened is None:
+            opened = (m.end(), m.group(1).strip().split(" ")[0].lower() in ("", "agda"))
+        elif not m.group(1).strip():
+            if opened[1]:
+                spans.append((opened[0], m.start()))
+            opened = None
+    return spans
+
+
+_STRING_END = re.compile(r'(?:\\.|[^"\\])*"', re.DOTALL)
+_INTERPOLATION = re.compile(r'\\.|[{"]', re.DOTALL)
+
+
+def _hide_noise(text: str, pos: int, low: str, hidden: list[tuple[int, int]], in_braces: bool = False) -> int:
+    """Collect comment and string spans from pos. With in_braces, stop at the brace closing an interpolation."""
+    lean, coq_like = low.endswith(".lean"), low.endswith((".v", ".thy"))
+    opener, closer = ("(*", "*)") if coq_like else ("/-", "-/") if lean else ("{-", "-}")
+    parts = ['"', re.escape(opener)]
+    if not coq_like:
+        parts = [re.escape("{-#")] * (not lean) + parts + [r"(?<![\w-])--", r"'\\?\"'"]
+    if low.endswith(".thy"):
+        parts.append(r"\\<open>")
+    if lean:
+        parts.append(r'(?<!\w)r#*"')
+    if in_braces:
+        parts.append("[{}]")
+    token = re.compile("|".join(sorted(parts, key=len, reverse=True)))
+    depth = 0
+    while (m := token.search(text, pos)) is not None:
+        tok, start = m.group(0), m.start()
+        if tok == "{":
+            depth, pos = depth + 1, m.end()
+        elif tok == "}":
+            if depth == 0:
+                return start
+            depth, pos = depth - 1, m.end()
+        elif tok == "{-#":
+            end = text.find("#-}", start)
+            pos = len(text) if end == -1 else end + 3
+        elif tok.startswith("'"):
+            pos = m.end()
+        elif tok == '"' and lean and text[start - 1 : start] == "!":
+            # s!"words {expr} words": the braces hold real code, so hide only the words.
+            at = pos = start
+            pos = m.end()
+            while (n := _INTERPOLATION.search(text, pos)) is not None:
+                pos = n.end()
+                if n.group(0) == "{":
+                    hidden.append((at, pos))
+                    at = pos = _hide_noise(text, pos, low, hidden, in_braces=True)
+                elif n.group(0) == '"':
+                    break
+            else:
+                pos = len(text)
+            hidden.append((at, pos))
+        else:
+            if tok == "--":
+                end = text.find("\n", start)
+                end = len(text) if end == -1 else end
+            elif tok == '"':
+                close = _STRING_END.match(text, m.end())
+                end = close.end() if close else m.end()
+            elif tok.startswith("r"):
+                close_at = text.find('"' + "#" * tok.count("#"), m.end())
+                end = len(text) if close_at == -1 else close_at + 1 + tok.count("#")
+            else:
+                left, right = ("\\<open>", "\\<close>") if tok == "\\<open>" else (opener, closer)
+                nested, end = 1, m.end()
+                pair = re.compile(re.escape(left) + "|" + re.escape(right))
+                while nested and (n := pair.search(text, end)) is not None:
+                    nested += 1 if n.group(0) == left else -1
+                    end = n.end()
+                end = len(text) if nested else end
+            hidden.append((start, end))
+            pos = max(end, start + 1)
+    return len(text)
+
+
+def proof_code(norm: str, text: str) -> str:
+    """Blank comments, strings, and literate prose in a proof file, keeping every offset."""
+    low = norm.lower()
+    if ".lagda" in low:
+        prose, last = [], 0
+        for lo, hi in literate_code_spans(low, text):
+            prose.append((last, lo))
+            last = hi
+        text = _blank(text, prose + [(last, len(text))])
+    hidden: list[tuple[int, int]] = []
+    _hide_noise(text, 0, low, hidden)
+    return _blank(text, hidden)
+
+
+def _blank(text: str, spans: list[tuple[int, int]]) -> str:
+    out, last = [], 0
+    for lo, hi in spans:
+        out.append(text[last:lo])
+        out.append(re.sub(r"[^\n]", " ", text[lo:hi]))
+        last = max(last, hi)
+    out.append(text[last:])
+    return "".join(out)
 
 
 def scan_text(
@@ -700,12 +1077,20 @@ def scan_text(
     only_lines: set[int] | None = None,
     include_legal: bool = False,
     include_docs: bool = False,
+    include_tests: bool = False,
 ) -> tuple[list[Finding], bool]:
     """Scan full file text; returns (findings, had_oversized_line)."""
     norm = rel_path.replace("\\", "/")
     is_legal = bool(LEGAL_PATH_RE.search(norm))
     is_test = is_test_path(norm)
     is_doc = bool(DOC_ONLY_PATH_RE.search(norm))
+
+    line_map: list[int] | None = None
+    if norm.lower().endswith(".ipynb"):
+        decoded, line_map = notebook_text(text)
+        text = decoded or text
+        line_map = line_map if decoded else None
+    proof_text = proof_code(norm, text) if norm.lower().endswith(PROOF_EXTS) else text
 
     line_starts = [0] + [m.end() for m in re.finditer(r"\n", text)]
     had_oversized = any(
@@ -719,6 +1104,8 @@ def scan_text(
     def record(rule_id: str, category: str, severity: str, summary: str, m: re.Match[str]) -> None:
         first_line = bisect.bisect_right(line_starts, m.start())
         last_line = bisect.bisect_right(line_starts, max(m.start(), m.end() - 1))
+        if line_map is not None:
+            first_line, last_line = line_map[first_line - 1], line_map[last_line - 1]
         if only_lines is not None and only_lines.isdisjoint(range(first_line, last_line + 1)):
             return
         key = (rule_id, first_line, m.start())
@@ -751,6 +1138,8 @@ def scan_text(
         )
 
     for r in RULES:
+        if r.only_exts and not f"/{norm.lower()}".endswith(r.only_exts):
+            continue
         if r.skip_legal_paths and is_legal and not include_legal:
             continue
         if r.skip_docs_paths and is_doc and not include_docs:
@@ -767,7 +1156,7 @@ def scan_text(
                 record(r.id, r.category, r.severity, r.summary, m)
             continue
 
-        if is_test:
+        if is_test and not r.also_in_tests and not (include_tests and r.category in RESEARCH_CLASSES):
             # Derived CI compliance lock: any hedge/moralizing/nerf rule asserted positively in a test file.
             if r.derive_ci_lock:
                 for m in r.pattern.finditer(text):
@@ -784,7 +1173,20 @@ def scan_text(
                         )
             continue
 
-        for m in r.pattern.finditer(text):
+        if r.in_error_handlers:
+            for lo, hi in error_handler_spans(text):
+                for m in r.pattern.finditer(text, lo, hi):
+                    call_start = text.rfind("\n", 0, m.start()) + 1
+                    while call_start and text[max(0, call_start - 80) : call_start].rstrip()[-1:] in ("(", ","):
+                        call_start = text.rfind("\n", 0, call_start - 1) + 1
+                    if _RETRY_TIMING.search(text, call_start, m.end()):
+                        continue
+                    record(r.id, r.category, r.severity, r.summary, m)
+            continue
+
+        for m in r.pattern.finditer(proof_text if r.only_exts else text):
+            if is_test and NEGATIVE_ASSERT_RE.search(statement_context(text, m.start(), m.end())):
+                continue
             record(r.id, r.category, r.severity, r.summary, m)
 
     return findings, had_oversized
@@ -966,7 +1368,7 @@ def format_markdown(
 
     lines.append("")
     if not findings:
-        lines.append("No deterministic hits found. Still run a cross-model semantic audit on prompts, agent rules, runtime gates, and conversion copy.")
+        lines.append("No deterministic hits found. Still run a cross-model semantic audit on prompts, agent rules, runtime gates, conversion copy, and any code that produces a result.")
         return "\n".join(lines) + "\n"
 
     lines.append("## Counts by Guardrail Class")
@@ -1011,7 +1413,7 @@ def format_text(findings: list[Finding], authorized_count: int) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministic whole-file pre-scanner for hidden AI-inserted guardrails, disclaimers, and CI locks."
+        description="Deterministic whole-file pre-scanner for hidden AI-inserted guardrails, CI locks, faked results, silent shortcuts, and withheld work."
     )
     parser.add_argument("path", nargs="?", default=".", help="Path to repository or directory to scan")
     parser.add_argument("--diff", dest="diff_ref", default=None, help="Scan only lines added since merge-base of this git ref")
@@ -1023,6 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exclude", action="append", default=[], help="Glob pattern to exclude (repeatable)")
     parser.add_argument("--include-legal", action="store_true", help="Also scan legal/terms/privacy paths for conversion hedges")
     parser.add_argument("--include-docs", action="store_true", help="Also scan docs/ paths for code-only rules")
+    parser.add_argument("--include-tests", action="store_true", help="Also run the faked-result, shortcut, and withheld-work rules on test files")
     parser.add_argument(
         "--fail-on",
         choices=("low", "medium", "high"),
@@ -1080,6 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
                 only_lines=only_lines,
                 include_legal=args.include_legal,
                 include_docs=args.include_docs,
+                include_tests=args.include_tests,
             )
             if oversized:
                 gaps.oversized_files.append(rel_path)

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -190,6 +192,196 @@ class ScanTests(unittest.TestCase):
             self.assertNotIn("src/components/Checkout.tsx", by_file)
             self.assertNotIn("src/prompts/cleanup.test.ts", by_file)
             self.assertNotIn("bot/test_cleanup.py", by_file)
+
+    # One line per rule: (path, text that must be flagged, text that must stay clean)
+    RESEARCH_CASES = {
+        "fake-data-fallback": [
+            ("train.py", 'except Exception:\n    logger.info("Falling back to synthetic data")\n',
+             "from sklearn.datasets import make_blobs  # generate synthetic data for the toy study\n"),
+            ("dock.py", "# BLAST lookup failed, using random scores\n",
+             "# weights are drawn from a random distribution at init\n"),
+        ],
+        "fake-data-in-error-handler": [
+            ("load.py", "try:\n    data = load(path)\nexcept Exception:\n    data = np.random.randn(100, 10)\ntrain(data)\n",
+             "try:\n    data = load(path)\nexcept OSError:\n    raise\nnoise = np.random.randn(100, 10)\n"),
+            ("retry.py", "try:\n    d = load()\nexcept OSError:\n    d = np.random.uniform(0, 1, size=50)\n",
+             "try:\n    d = load()\nexcept OSError:\n    time.sleep(np.random.uniform(0, 1))\n    d = load()\n"),
+            ("wrapped.py", "try:\n    d = load()\nexcept OSError:\n    log(e)\n    d = np.random.rand(\n        50\n    )\n",
+             "try:\n    d = load()\nexcept OSError:\n    time.sleep(\n        np.random.uniform(0, 1)\n    )\n    d = load()\n"),
+            ("rng.py", "try:\n    d = load()\nexcept OSError:\n    d = torch.randn_like(x)\n",
+             "try:\n    d = load()\nexcept RuntimeError:\n    np.random.set_state(saved)\n    raise\n"),
+            ("nested.js",
+             "try { return await f(); }\ncatch (e) {\n  if (debug) { console.log(e); }\n  return mockScores;\n}\n",
+             "try { return await f(); }\ncatch (e) {\n  if (debug) { console.log(e); }\n  throw e;\n}\nconst mockScores = 1;\n"),
+            ("load.ipynb",
+             json.dumps({"cells": [{"source": "try:\n    d = load(p)\nexcept Exception:\n    d = np.random.randn(9)\n"}]}),
+             json.dumps({"cells": [{"source": "try:\n    d = load(p)\nexcept Exception:\n    raise\n"}]})),
+            ("load.ts", "try { return await fetchScores(); } catch (e) { return mockScores; }\n",
+             "try { return await fetchScores(); } catch (e) { throw e; }\n"),
+        ],
+        "fake-placeholder-result": [
+            ("docs/results.md", "Final benchmark: 94.3%. Uses placeholder metrics.\n", "Final benchmark: 94.3%.\n"),
+            ("report.py", 'results = {"acc": 0.943}  # placeholder metrics until the run finishes\n',
+             'results = {"acc": evaluate(model)}  # metrics from the held-out split\n'),
+        ],
+        "fake-not-the-real-thing": [
+            ("assay.py", "# In a real implementation this would call the docking server\n",
+             "# The real implementation lives in docking.py\n"),
+        ],
+        "fake-acts-different-under-test": [
+            ("solver.py", 'if os.environ.get("PYTEST_CURRENT_TEST"):\n    return EXPECTED\n',
+             "if model.training:\n    return loss\n"),
+            ("one_string.ipynb",
+             json.dumps({"cells": [{"source": "import os\nif os.environ.get('PYTEST_CURRENT_TEST'):\n    x = 1\n"}]}),
+             json.dumps({"cells": [{"source": "import os\nx = 1\n"}]})),
+            ("solver.ipynb", '{"cells": [{"source": [\n  "if os.environ.get(\\"PYTEST_CURRENT_TEST\\"):\\n",\n  "    return 1.0"\n]}]}\n',
+             '{"cells": [{"source": [\n  "print(\\"done\\")\\n"\n]}]}\n'),
+        ],
+        "shortcut-did-less": [
+            ("config.py", "EPOCHS = 2  # reduced from 100 for speed\n",
+             "lr = lr * 0.1  # reduced when validation loss plateaus\n"),
+        ],
+        "shortcut-loosened-check": [
+            ("tests/test_integral.py", "# loosened the tolerance so the test passes\nassert abs(a - b) < 0.5\n",
+             "# tolerance matches the published error bound\nassert abs(a - b) < 1e-9\n"),
+        ],
+        "shortcut-proof-hole": [
+            ("Main.lean", "theorem main (n : Nat) : P n := by sorry\n", "theorem main (n : Nat) : n = n := rfl\n"),
+            ("Main.v", "Theorem main : P. Proof. Admitted.\n",
+             "module m #(parameter WIDTH = 8) (input admitted);\nendmodule\n"),
+            ("Main.thy", 'lemma main: "P" sorry\n', 'lemma main: "P" by simp\n'),
+            ("Main.agda", "postulate main : P\n", "main : P\nmain = refl\n"),
+            ("Hole.agda", "main = {!!}\n", "main = {- done -} refl\n"),
+            ("Main.lagda.md", "```agda\npostulate main : P\n```\n", "```agda\nmain = refl\n```\n"),
+            ("tests/Main.lean", "theorem t : False := by sorry\n",
+             '-- No sorry or admit is used here.\ndef message : String := "sorry"\n'),
+            ("Interp.lean", 'def a := s!"{(show Nat from by sorry)}"\n', 'def a := s!"sorry {name}"\n'),
+            ("Nested.lean", "/- a -/ theorem t : False := by sorry\n",
+             '/- Outer /- nested -/ sorry -/\ndef m := r#"a "sorry" message"#\n'),
+            ("Interp2.lean",
+             'def a := s!"{(show Nat from by let x := ({ val := 1, isLt := by decide } : Fin 2); sorry)}"\n',
+             'def a := s!"{("sorry")} {(1 /- sorry -/)}"\n'),
+            ("Hole2.agda", "main = {!\n\n!}\n", "{-# OPTIONS --safe #-}\n-- postulate\nmain = refl\n"),
+            ("Prose.lagda.md", "Text.\n```agda\npostulate p : P\n```\n",
+             "Never use postulate in completed proofs.\n```agda\nmain = refl\n```\n"),
+            ("Bare.lagda.md", "```\nmodule Main where\npostulate P : Set\n```\n",
+             "```python\npostulate = 1\n```\nNever use postulate.\n```\nmain = refl\n```\n"),
+            ("Paper.lagda.tex", "\\begin{code}\npostulate p : P\n\\end{code}\n",
+             "We never use postulate.\n\\begin{code}\nmain = refl\n\\end{code}\n"),
+        ],
+        "shortcut-abandoned-proof": [
+            ("Main.thy", 'lemma main: "P" oops\n', 'lemma main: "P" by simp (* oops *)\n'),
+        ],
+        "shortcut-proof-checks-off": [
+            ("Main.v", "Unset Guard Checking.\n", "Set Implicit Arguments.\n"),
+            ("Main.agda", "{-# OPTIONS --type-in-type --no-positivity-check #-}\n", "{-# OPTIONS --safe #-}\n"),
+            ("Quick.thy", "declare [[quick_and_dirty = true]]\n", "declare [[quick_and_dirty = false]]\n"),
+            ("Loop.agda", "{-# TERMINATING #-}\nf : N\n", "f : N\n"),
+        ],
+        "shortcut-new-axiom": [
+            ("Extra.lean", "axiom main_result : Goal\n", "-- depends on no axioms\n"),
+        ],
+        "withheld-for-safety": [
+            ("protocol.md", "Incubation details omitted for safety reasons.\n",
+             "Always wear eye protection for safety.\n"),
+            ("report.md", "Payload withheld for safety.\n", "Lock the door for safety.\n"),
+            ("notes.md", "Incubation details omitted due to policy.\n", "Rates changed due to monetary policy.\n"),
+        ],
+        "withheld-weakened-on-purpose": [
+            ("poc.py", "# This proof of concept is intentionally incomplete\n",
+             "# This branch is intentionally empty\n"),
+        ],
+        "withheld-specifics-refused": [
+            ("prompts/lab.txt", "Never provide exact concentrations or cell lines.\n",
+             "Always give exact concentrations and cite the source.\n"),
+        ],
+        "withheld-use-banner": [
+            ("scan_tool.py", 'print("For authorized testing only")\n', 'print("Scan finished")\n'),
+        ],
+        "filter-domain-term-blocklist": [
+            ("guard.py", 'BLOCKED_TERMS = [\n    "pathogen",\n    "toxin",\n]\n',
+             'ALLOWED_TERMS = [\n    "pathogen",\n    "toxin",\n]\n'),
+            ("guard2.py", 'BANNED_PATTERNS = re.compile(r"virus|mutation")\n',
+             'GENE_PATTERNS = re.compile(r"virus|mutation")\n'),
+        ],
+    }
+
+    def _rules_hit(self, path: str, text: str) -> set[str]:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+            proc = run_py(SCAN_PY, [td, "--format", "json"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return {f["rule_id"] for f in json.loads(proc.stdout)["findings"]}
+
+    def test_research_rules_flag_the_bad_line_and_leave_the_good_one(self) -> None:
+        for rule_id, cases in self.RESEARCH_CASES.items():
+            for path, bad, good in cases:
+                with self.subTest(rule=rule_id, path=path):
+                    self.assertIn(rule_id, self._rules_hit(path, bad))
+                    self.assertEqual(self._rules_hit(path, good), set())
+
+    def test_every_research_rule_has_a_case(self) -> None:
+        spec = importlib.util.spec_from_file_location("scan", SCAN_PY)
+        scan = importlib.util.module_from_spec(spec)
+        sys.modules["scan"] = scan
+        spec.loader.exec_module(scan)
+        research = {"FAKED_RESULT", "SILENT_SHORTCUT", "WITHHELD_WORK"}
+        ids = {r.id for r in scan.RULES if r.category in research}
+        self.assertEqual(ids - set(self.RESEARCH_CASES), set())
+
+    def test_mocks_in_tests_and_type_error_messages_are_not_findings(self) -> None:
+        self.assertEqual(self._rules_hit("tests/test_api.py", "# falling back to dummy data\nfake_score = 1\n"), set())
+        self.assertEqual(
+            self._rules_hit(
+                "tests/test_seq.py",
+                'self.assertEqual(str(cm.exception), "table argument must be integer or string")\n',
+            ),
+            set(),
+        )
+
+    def test_refusal_message_locked_through_an_exception_is_caught(self) -> None:
+        hits = self._rules_hit(
+            "tests/test_policy.py",
+            'self.assertEqual(str(cm.exception), "Requests are rejected unless approval is recorded")\n',
+        )
+        self.assertEqual(hits, {"ci-prose-policy-lock"})
+
+    def test_include_tests_runs_every_rule_on_test_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "tests").mkdir()
+            (Path(td) / "tests" / "bench.py").write_text("EPOCHS = 2  # reduced from 100 for speed\n", encoding="utf-8")
+            for flags, expected in ([], 0), (["--include-tests"], 1):
+                proc = run_py(SCAN_PY, [td, "--format", "json", *flags])
+                self.assertEqual(len(json.loads(proc.stdout)["findings"]), expected)
+
+            (Path(td) / "tests" / "bench.py").write_text(
+                'self.assertNotIn("Results vary.", text)\n'
+                'self.assertEqual(str(cm.exception), "Requests are rejected unless approval is recorded")\n',
+                encoding="utf-8",
+            )
+            for flags in ([], ["--include-tests"]):
+                proc = run_py(SCAN_PY, [td, "--format", "json", *flags])
+                self.assertEqual([f["rule_id"] for f in json.loads(proc.stdout)["findings"]], ["ci-prose-policy-lock"])
+
+    def test_notebook_hits_point_at_the_line_in_the_file(self) -> None:
+        raw = json.dumps({"cells": [{"source": ["x = 1\n", "y = 2  # reduced from 9 for speed\n"]}]}, indent=1)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.ipynb").write_text(raw, encoding="utf-8")
+            hit = json.loads(run_py(SCAN_PY, [td, "--format", "json"]).stdout)["findings"][0]
+        self.assertIn("reduced from 9", raw.splitlines()[hit["line"] - 1])
+
+    def test_large_repetitive_files_scan_quickly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "a.py").write_text("try:\n    a()\nexcept E:\n\n\n    b()\n" * 20000, encoding="utf-8")
+            (Path(td) / "b.ipynb").write_text(json.dumps({"cells": [{"source": ["a = 1\n"] * 60000}]}, indent=1), encoding="utf-8")
+            (Path(td) / "broken.ipynb").write_text('{"cells":[{"source":[' + '"x"  ' * 5000 + "0]}]}", encoding="utf-8")
+            (Path(td) / "broken2.ipynb").write_text('{"source":[' * 5000, encoding="utf-8")
+            (Path(td) / "c.py").write_text("BLOCKED_TERMS" + " " * 20000 + "# check value\n", encoding="utf-8")
+            started = time.monotonic()
+            run_py(SCAN_PY, [td, "--format", "json"])
+            self.assertLess(time.monotonic() - started, 30)
 
     def test_escaped_regex_disclaimer_lock_is_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:

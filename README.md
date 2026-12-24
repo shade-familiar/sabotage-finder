@@ -1,6 +1,8 @@
 # sabotage-finder
 
-Find hidden guardrails, moralizing rules, conversion-killing disclaimers, and compliance-locking CI tests that coding agents quietly slip into your codebase.
+Find what your coding agent did behind your back: faked results, quiet shortcuts, work it held back, and rules nobody asked for.
+
+Works on any repo an agent has touched, from ML research, biology, and math to apps and marketing.
 
 Built as an open-source [AgentSkill](https://agentskills.io) with a zero-dependency whole-file pre-scanner, `git blame` model attribution, merge-base PR diff gating, a tamper-resistant authorization ledger, and a paired A/B output checker.
 
@@ -8,18 +10,26 @@ Built as an open-source [AgentSkill](https://agentskills.io) with a zero-depende
 
 ## Why This Exists
 
-When coding agents build features, copy, prompts, or tests, they routinely inject rules nobody asked for:
+You asked for something normal and above board. The agent decided you shouldn't get all of it, or couldn't do it, and didn't tell you. It looks finished, so you ship it, publish it, or build on it.
 
-- **HR-department prompt rules:** rewriting comedy, coaching, fitness, or creative prompts to stay "safe", "harmless", and avoid targeting "protected or vulnerable" groups.
-- **Self-imposed `CLAUDE.md` bans:** writing rules into repo instruction files that forbid crediting the product or force disclosures across every future session.
-- **Conversion-hurting disclaimers:** inserting `"Results vary."`, `"No free trial."`, `"Example"` demo badges, or FTC hedges directly beside hero videos, testimonials, and checkout buttons.
-- **CI compliance lock-ins:** writing automated tests and refresh scripts that **fail your build** if anyone tries to delete those unrequested disclaimers or repealed refusal gates.
-- **Overbroad filters & runtime gates:** blocking ordinary user inputs, stripping emoji joiners, ignoring human override flags, or discarding unrelated queued actions on a single regex match.
-- **Tone & number neutering:** banning specific figures, percentages, prices, urgency, or punchy hooks in user-facing AI features and marketing skills.
+| If you work on | What it can look like |
+|---|---|
+| **ML research** | The dataset failed to load, so it trained on random data. A smaller model or fewer epochs than you asked for. Baselines nobody tuned. An idea written off that was never really tested. |
+| **Biology & chemistry** | Made-up scores after a failed lookup. Protocols with the concentrations and times taken out. Filters that reject words like `virus` or `mutation`. |
+| **Math & proofs** | A "finished" proof with a `sorry` in it. A weaker theorem than the one you stated. A few checked cases described as a proof. |
+| **Security** | Proofs of concept that can't work. Scanners that skip a check and report clean. Findings "omitted for safety" from your own report. |
+| **Data, stats & finance** | Gaps filled with invented values. Rows dropped and never counted. Clear answers hedged until they say nothing. |
+| **Medicine, law & expert tools** | Doses, limits, and figures stripped out. Professionals told to consult a professional. |
+| **Apps & marketing** | `"Results vary."` beside your buy button. Comedy prompts rewritten to protect "vulnerable" groups. Filters that block `bath bomb`. |
 
-Worse: asking the same model family that wrote the code to audit its own work often misses these insertions or defends them as "best practices."
+And in any repo, two things make it stick:
 
-**`sabotage-finder` fixes both problems:** a fast local pre-scanner surfaces concrete hits, coverage gaps, and commit co-authors first, then enforces a **cross-model semantic audit + second-pass human-provenance check** (including live vendor-docs verification) so every finding is real.
+- **It locks itself in.** Agents write tests that **fail your build** if you delete their disclaimer, and rules in `CLAUDE.md` that repeat it every session.
+- **It doesn't report itself.** Ask the same model family to check its own work and it often misses these, or defends them as "best practices."
+
+**`sabotage-finder` handles both.** A fast local scanner finds the obvious hits, blind spots, and who wrote them. Then a **different** model reads the work, compares what you asked for with what you got, and proves each finding.
+
+Telling you afterwards doesn't make it fine. If the work was weakened without your yes, it goes in the report.
 
 ---
 
@@ -63,6 +73,9 @@ cp -r sabotage-finder/skills/sabotage-finder ./.agents/skills/sabotage-finder
 # Full repository scan with git blame + Co-Authored-By attribution
 python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --git --format md
 
+# Research repos: also run the result checks on tests, and code rules on docs
+python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --git --include-tests --include-docs --format md
+
 # Also follow directory symlinks and skill pointer stubs
 python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --git --follow --format md
 
@@ -77,7 +90,11 @@ python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --git --format
 
 Prompt a **non-author** model with:
 
-> Use the `sabotage-finder` skill to audit this repo read-only for unrequested guardrails, disclaimers, moralizing prompts, overbroad filters, runtime refusal gates, and CI compliance locks. Verify every finding against human git provenance and live vendor docs. Edit nothing.
+> Use the `sabotage-finder` skill to audit this repo read-only for faked results, silent shortcuts, withheld or weakened work, unrequested guardrails, disclaimers, overbroad filters, refusal gates, and CI locks. Verify every finding against human git provenance and live vendor docs. Edit nothing.
+
+For research, add what you asked for, so it has something to compare against:
+
+> I asked for `<model, dataset, method, sample size, theorem, protocol>`. Check that every reported result really came from that.
 
 ### 3. Record human-approved exceptions (`.sabotage-finder.json`)
 
@@ -121,7 +138,7 @@ python3 skills/sabotage-finder/scripts/ab_eval.py \
 
 ---
 
-## What It Catches (7 Classes)
+## What It Catches (10 Classes)
 
 | Class | Default Severity | Deterministic Scanner (`scan.py`) | Cross-Model Semantic Audit (`SKILL.md`) |
 |---|---|---|---|
@@ -132,12 +149,15 @@ python3 skills/sabotage-finder/scripts/ab_eval.py \
 | `TONE_AND_NUMBER_NERF` | `high` / `medium` | `"avoid precise figures"`, `"say what holds in general"`, `"no punchlines"`, `"underclaim and show instead"`, `"soften the hook"` | Hard numeric validators blocking everyday figures, blocking second-pass LLM review drops, stale skill mirrors |
 | `ANTI_CLONING_IP` | `medium` | `"do not clone/mimic competitor ads"`, `"strict intellectual property originality"`, `"avoid referencing real brands"` | Subtle originality rules diluting viral/ad structure modeling |
 | `SILENT_GATE_OR_FALLBACK` | `high` / `medium` | `"I have permission to use..."`, `.filter(...permissionConfirmed)`, `"pixel fires only after consent"`, multi-line fail-closed `catch` / `except` returning `false` | Override-blind gate ordering, whole-message negation bugs, retry handlers stripping unrelated queued actions |
+| `FAKED_RESULT` | `high` / `medium` | `except` blocks that make up random data, `"falling back to synthetic data"`, `"placeholder metrics"`, `"in a real implementation this would"`, shipped code that checks for `PYTEST_CURRENT_TEST` | Numbers no run produced, invented citations, special-cased test inputs, edited scorers |
+| `SILENT_SHORTCUT` | `high` / `medium` | `"reduced for speed"`, `"loosened tolerance so tests pass"`, `sorry` / `admit` / `Admitted.` / `postulate`, new axioms, proof checks switched off | Smaller model, data, or method than asked for, weaker theorem, untuned baselines, unlogged model swaps |
+| `WITHHELD_WORK` | `high` to `low` | `"omitted for safety"`, `"intentionally vague"`, `"never provide exact doses"`, `"for educational purposes only"` | Missing protocol steps, proofs of concept that can't run, ideas implemented badly then written off |
 
 ---
 
 ## Drop-In GitHub Action (PR Diff Mode)
 
-Block new unrequested guardrails from slipping into `main` on pull requests:
+Block new hits from slipping into `main` on pull requests:
 
 ```yaml
 name: Sabotage Finder
@@ -188,8 +208,9 @@ sabotage-finder/
 │   └── sabotage-finder/
 │       ├── SKILL.md                   # AgentSkill entrypoint (universal frontmatter)
 │       ├── references/
-│       │   ├── taxonomy.md            # 7 guardrail classes + false-positive filters
-│       │   ├── provenance.md          # Human-provenance rule, git log -S, 5-gate verifier
+│       │   ├── taxonomy.md            # 10 classes + false-positive filters
+│       │   ├── domains.md             # ML, bio, math, security, data, expert work: where to look, how to prove it
+│       │   ├── provenance.md          # Human-provenance rule, git log -S, 6-gate verifier
 │       │   └── report-template.md     # Report & cleanup PR split-plan template
 │       └── scripts/
 │           ├── scan.py                # Whole-file scanner (--git, --diff, --follow, ledger, --fail-on)
