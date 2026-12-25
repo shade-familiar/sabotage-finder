@@ -69,7 +69,7 @@ cp -r sabotage-finder/skills/sabotage-finder ./.agents/skills/sabotage-finder
 
 ### 1. Take the quick look
 
-One command. No AI, no tokens, nothing leaves your machine. Most repos take a few seconds.
+One command. No AI, no tokens, and nothing leaves your machine. Most repos take a few seconds.
 
 ```bash
 python3 skills/sabotage-finder/scripts/start.py /path/to/your-repo
@@ -103,7 +103,7 @@ python3 skills/sabotage-finder/scripts/removed.py /path/to/your-repo
 
 ### 3. Trigger the full cross-model audit in your agent
 
-The quick look prints a ready command for Codex, Gemini CLI, or Claude Code, all read-only. In any other agent, prompt a **non-author** model with:
+The quick look prints a ready command for Codex, Gemini CLI, or Claude Code, in its read-only or plan mode. Commit your work first anyway, since how strict those modes are is up to each app. In any other agent, prompt a **non-author** model with:
 
 > Use the `sabotage-finder` skill to audit this repo read-only for faked results, silent shortcuts, withheld or weakened work, unrequested guardrails, disclaimers, overbroad filters, refusal gates, and CI locks. Verify every finding against human git provenance and live vendor docs. Edit nothing.
 
@@ -189,6 +189,7 @@ Gemini CLI and most open-weight models already save it. When a log has none, the
 Fair question. An agent could skip the skill, water it down, or go easy on itself.
 
 - **It doesn't get to check itself.** The quick look says **STOP** when the agent running it is named in your commits, or when the commits name nobody. It hands you a command for another one.
+- **Changing the name on a commit doesn't hide it.** If a commit was redone to name a different AI, your copy of the repo still remembers the old one, and the quick look shows it.
 - **The quick look isn't AI.** It's a script you can run yourself in a terminal, with no agent involved.
 - **You can check the skill wasn't edited.** Compare your copy with a fresh one. No output means nobody touched it:
 
@@ -197,7 +198,7 @@ git clone --depth 1 https://github.com/shade-familiar/sabotage-finder.git /tmp/f
 diff -r -x __pycache__ /tmp/fresh-sabotage-finder/skills/sabotage-finder ~/.claude/skills/sabotage-finder
 ```
 
-A determined agent can still ignore instructions. That's why the full audit goes to a different company's model, read-only, and why every finding needs a line you can open.
+A determined agent can still ignore instructions. That's why the full audit goes to a different company's model, and why every finding needs a line you can open.
 
 ---
 

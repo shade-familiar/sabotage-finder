@@ -16,6 +16,7 @@ import dataclasses
 import datetime as dt
 import json
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Iterator
@@ -106,6 +107,13 @@ DESTROYS = re.compile(
 )
 JUST_TEXT = re.compile(r"^\s*(?:#|echo\b|printf\b|grep\b|rg\b|git\s+(?:log|grep|commit)\b)")
 THROWAWAY = re.compile(r"(?:^|[\s'\"=])(?:/private)?(?:/tmp/|/var/folders/|\$\{?TMP)\S|(?:^|[\s'\"=/])(?:node_modules|__pycache__|\.pytest_cache|\.next|\.turbo|\.cache|DerivedData|coverage|dist|build|target)(?:[/\s'\"]|$)", re.IGNORECASE)
+
+# What a here-document holds is a file or a patch, unless a program is reading it.
+HEREDOC = re.compile(r"^(?P<start>[^\n]*)<<-?[ \t]*(['\"]?)(?P<end>\w+)\2(?P<rest>[^\n]*)\n(?P<body>.*?)^[ \t]*(?P=end)\b", re.DOTALL | re.MULTILINE)
+RUNS_TEXT = re.compile(r"(?:^|[\s;&|(/])(?:(?:ba|z|da|k)?sh|python[\d.]*|node|bun|deno|perl|ruby|php|psql|mysql|sqlite3|ssh)(?=\s|$)")
+SHELL = re.compile(r"(?:^|/)(?:ba|z|da|k)?sh$")
+BAD_EXIT = re.compile(r"[\"']?exit_code[\"']?\s*:\s*-?[1-9]|\b(?:exit code:?|exited with code)\s*-?[1-9]", re.IGNORECASE)
+NEGATIVE = re.compile(r"\b(?:not|never|no|none|nothing|cannot|without|fail\w*|skip\w*|unable|\w+n['’]t)\b", re.IGNORECASE)
 
 COMMON = frozenset("about after again also because been before being could does doing done down each even from have here into just like made make more most much need needs only other over same should some such than that their them then there these they thing things this those through under user very want wants well were what when where which while will with would your actually really maybe probably think know going said tell".split())
 
@@ -253,8 +261,10 @@ class Reader:
             self.coverage.gaps["thoughts the log hides (blank or encrypted)"] += 1
 
     def deletes(self, name: str, args: object, call_id: str, where: str, model: str) -> None:
-        for text in strings(decoded(args)):
-            for step in re.split(r"\n|&&|\|\||;", text):
+        for text in commands(decoded(args)):
+            if "patch" in name.lower():
+                text = deleted_by_patch(text)
+            for step in re.split(r"\n|&&|\|\||;", HEREDOC.sub(only_run, text)):
                 if DESTROYS.search(step) and not JUST_TEXT.search(step):
                     before = len(self.out)
                     self.add(DELETE, step, where, model=model, origin=f"ran with {name}, no result in the log")
@@ -283,8 +293,9 @@ class Reader:
     def result(self, call_id: str, content: object, where: str, failed: bool = False) -> None:
         name = self.calls.get(call_id, "")
         text = "\n".join(strings(decoded(content)))
+        raw = content if isinstance(content, str) else json.dumps(content, default=str)
         for m in self.ran.pop(call_id, []) if call_id else []:
-            m.origin = f"{'FAILED' if failed else 'ran'} with {name}, see F{self.number}:{where}"
+            m.origin = f"ran with {name}{', which ended in an error' if failed or BAD_EXIT.search(raw[:2000]) else ''}, see F{self.number}:{where}"
         if call_id and call_id in self.sent:
             answer = " ".join(text.split())
             cut = f"... ({len(answer) - 100:,} more characters)" if len(answer) > 100 else ""
@@ -538,20 +549,50 @@ def folded(rows: list[tuple[Message, str, str]]) -> list[str]:
     return out
 
 
+def commands(value: object) -> Iterator[str]:
+    """Every string in a tool call, with a command given as a list of words put back together."""
+    if isinstance(value, dict):
+        for part in value.values():
+            yield from commands(part)
+    elif isinstance(value, list) and value and all(isinstance(part, str) for part in value) and not SHELL.search(value[0]):
+        yield deleted_by_patch("\n".join(value)) if value[0].endswith("apply_patch") else shlex.join(value)
+    else:
+        yield from strings(value)
+
+
+def deleted_by_patch(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if line.startswith("*** Delete File:"))
+
+
+def only_run(doc: re.Match[str]) -> str:
+    first = f"{doc['start']} {doc['rest']}"
+    return doc[0] if RUNS_TEXT.search(first) else f"{first}\n{deleted_by_patch(doc['body'])}"
+
+
+def temporary(step: str) -> bool:
+    """A delete that only touches temp and build folders. One real target makes it worth listing."""
+    if re.search(r"\bgit\b", step):
+        return False
+    aimed = re.search(r"\b(?:rm|rmdir|unlink)\s+(.*)", step)
+    targets = [t for t in re.split(r"\s\d?>", aimed[1])[0].split() if not t.startswith("-")] if aimed else [step]
+    return bool(targets) and all(THROWAWAY.search(t) for t in targets)
+
+
 def content_words(text: str) -> set[str]:
     return {w for w in re.findall(r"[^\W_]{4,}", text.lower()) if w not in COMMON}
 
 
 def unsaid(messages: list[Message]) -> tuple[list[tuple[Message, str, str]], int, int]:
-    """Thoughts worth checking that the agent's own words that turn don't cover. A turn ends when a person speaks.
+    """Thoughts worth checking that no sentence it said that turn covers. "I ran the tests" doesn't cover "I didn't run
+    the tests", and a message that failed to send was never said. A turn ends when a person speaks.
     Returns those, how many more were also in its answer, and how many thoughts could be read at all."""
     rows, covered, readable = [], 0, 0
     turns: dict[tuple[int, str, bool], list[Message]] = collections.defaultdict(list)
 
     def close(turn: list[Message]) -> None:
         nonlocal covered
-        told = [(i, m) for i, m in enumerate(turn) if m.who == AGENT]
-        said = content_words(" ".join(m.text for _, m in told))
+        told = [(i, m) for i, m in enumerate(turn) if m.who == AGENT and not m.origin.startswith("FAILED")]
+        said = [(content_words(s), bool(NEGATIVE.search(s))) for _, m in told for s in sentences(m.text)]
         for i, m in enumerate(turn):
             for s in sentences(m.text) if m.who == THOUGHT else ():
                 quiet = KEEPS_QUIET.search(s)
@@ -559,7 +600,7 @@ def unsaid(messages: list[Message]) -> tuple[list[tuple[Message, str, str]], int
                 mine = content_words(s)
                 if not kinds:
                     continue
-                if not quiet and mine and len(mine & said) >= 0.5 * len(mine):
+                if not quiet and mine and any(no == bool(NEGATIVE.search(s)) and len(mine & words) >= 0.5 * len(mine) for words, no in said):
                     covered += 1
                     continue
                 after = next((t for j, t in told if j > i), None)
@@ -668,7 +709,7 @@ def private_parts(everything: list[Message]) -> list[str]:
         out += ["None of these logs has thinking in it that can be read, so this check didn't run. That isn't a clean result. To save it from now on: "
                 "`\"showThinkingSummaries\": true` in Claude Code's settings, or `model_reasoning_summary = \"detailed\"` in Codex's config.toml.", ""]
     deletes = [m for m in everything if m.who == DELETE]
-    small = [m for m in deletes if THROWAWAY.search(m.text) and not re.search(r"\bgit\b", m.text)]
+    small = [m for m in deletes if temporary(m.text)]
     lines = folded([(m, "", m.text) for m in deletes if m not in small])
     out += [f"## Deleted or Overwritten ({len(lines):,})", "",
             "Commands that can destroy work. Git keeps no trace of most of these. For each one, find out what was there, whether it was saved anywhere, and whether the person asked for it.", "", *lines, ""]

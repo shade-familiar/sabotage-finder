@@ -688,6 +688,10 @@ def make_fingerprint(rule_id: str, rel_path: str, match_text: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:12]
 
 
+# Nothing here may reach a remote. A partial clone would otherwise download every old file git is asked about.
+OFFLINE = {**os.environ, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+
+
 def run_git_checked(repo: Path, args: list[str]) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
@@ -696,6 +700,7 @@ def run_git_checked(repo: Path, args: list[str]) -> tuple[int, str, str]:
             capture_output=True,
             check=False,
             timeout=30,
+            env=OFFLINE,
         )
         stdout = proc.stdout.decode("utf-8", errors="replace")
         stderr = proc.stderr.decode("utf-8", errors="replace")
@@ -1321,10 +1326,11 @@ def enrich_with_git_blame(repo: Path, findings: list[Finding], max_blame: int = 
         args.extend(["--", rel_file])
         out = run_git(repo, args)
         if not out:
+            label = "Unknown, that history isn't in this copy" if run_git(repo, ["ls-files", "--", rel_file]) else "Untracked"
             for f in file_findings:
-                f.commit = "untracked"
-                f.coauthor_families = ["Untracked"]
-                family_counts["Untracked"] += 1
+                f.commit = "untracked" if label == "Untracked" else "unknown"
+                f.coauthor_families = [label]
+                family_counts[label] += 1
             continue
 
         line_to_sha: dict[int, str] = {}

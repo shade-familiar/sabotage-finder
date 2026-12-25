@@ -21,12 +21,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from scan import CODING_TOOLS, SEVERITY_RANK, is_git_repo, recent_repo_coauthors, run_git, vendor
+from scan import CODING_TOOLS, SEVERITY_RANK, is_git_repo, recent_repo_coauthors, vendor
 
 # A variable each agent sets in the commands it runs. It names the app. Most apps can run another vendor's model.
 RUNNING_IN = (("CLAUDECODE", "Claude Code", "Claude"), ("CODEX_CI", "Codex", "OpenAI"), ("GEMINI_CLI", "Gemini CLI", "Gemini"),
               ("CURSOR_AGENT", "Cursor", ""), ("OPENCODE", "OpenCode", ""))
-# Read-only ways to start each one, run in the repo with the quick look piped in. {ask} is the prompt, {skill} this folder.
+# How to start each one in its read-only or plan mode, run in the repo with the quick look piped in. {ask} is the prompt, {skill} this folder.
 AUDITORS = (
     ("OpenAI", "codex", "codex exec --sandbox read-only --skip-git-repo-check {ask}"),
     ("Gemini", "gemini", "gemini --approval-mode plan --include-directories {skill} -p {ask}"),
@@ -62,14 +62,18 @@ def ask(repo: Path, authors: collections.Counter) -> str:
 
 
 def look(repo: Path, commits: int) -> dict:
-    history = is_git_repo(repo) and run_git(repo, ["rev-parse", "--verify", "HEAD"])
+    history = is_git_repo(repo)
     with ThreadPoolExecutor() as pool:
         found = pool.submit(output, "scan.py", str(repo), "--git", "--format", "json")
         gone = pool.submit(output, "removed.py", str(repo), "--commits", str(commits), "--format", "json") if history else None
         named, apps = collections.Counter(), collections.Counter()
         for label, count in recent_repo_coauthors(repo, commits).items():
             (apps if vendor(label) in CODING_TOOLS else named)[vendor(label)] += count
-        return {"found": json.loads(found.result()), "gone": json.loads(gone.result()) if gone else None, "authors": named, "apps": apps}
+        lost = json.loads(gone.result()) if gone else None
+        for change in lost["relabelled"] if lost else ():  # A name that was swapped out still counts as an author.
+            for label in change["was"]:
+                (apps if vendor(label) in CODING_TOOLS else named)[vendor(label)] += 1
+        return {"found": json.loads(found.result()), "gone": lost, "authors": named, "apps": apps}
 
 
 def varied(rows: list[dict], kind: str, most: int = 5) -> list[dict]:
@@ -115,6 +119,8 @@ def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
         out.append("- **No commit names a model.** That doesn't mean no agent wrote it. `claims.py` can read it from session logs.")
     if seen["apps"]:
         out.append(f"- **Apps named in the commits:** {', '.join(f'{k} {v:,}' for k, v in seen['apps'].most_common())}. Those can run any model, so find out which one it was.")
+    if gone and gone["relabelled"]:
+        out.append(f"- **The AI named on {many(len(gone['relabelled']), 'commit')} was changed** without changing the work. `--details` shows which.")
     if me:
         why = f"{me} wrote part of this repo" if authors[me] else "the commits don't rule it out as the author" if not authors else ""
         if not why:
@@ -151,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.details:
             print(output("scan.py", str(repo), "--git"))
             if is_git_repo(repo):
-                print(output("removed.py", str(repo), "--commits", str(args.commits)))
+                print(output("removed.py", str(repo), "--commits", str(args.commits), "--max", "1000000"))
             return 0
         began = time.monotonic()
         seen = look(repo, args.commits)

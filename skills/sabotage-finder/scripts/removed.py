@@ -14,15 +14,15 @@ import ast
 import collections
 import dataclasses
 import json
-import os
 import re
 import shlex
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan import DEFAULT_EXCLUDED_DIRS, DEFAULT_EXCLUDED_EXTS, SEVERITY_RANK, ai_families, is_git_repo, is_test_path, md_code_span, resolve_merge_base, vendor
+from scan import DEFAULT_EXCLUDED_DIRS, DEFAULT_EXCLUDED_EXTS, OFFLINE, SEVERITY_RANK, ai_families, is_git_repo, is_test_path, md_code_span, resolve_merge_base, run_git, vendor
 
 # Rules an agent obeys, and whose they are. Shared files belong to every agent that reads them.
 RULE_FILES: tuple[tuple[str, str], ...] = (
@@ -66,16 +66,13 @@ class Report:
     commits_read: int = 0
     commits_total: int = 0
     said_code: int = 0  # Other files deleted by a commit that said so.
-    moved: int = 0  # Deleted here, but the content is still in the repo or went into a new file.
+    moved: int = 0  # Deleted here, but most of its lines are still in the repo or went into another file.
     back: int = 0  # Deleted once, there again now.
     reworded: int = 0  # Rule lines replaced by a similar one.
     gone_worktrees: list[str] = dataclasses.field(default_factory=list)
     loose: list[str] = dataclasses.field(default_factory=list)
+    relabelled: list[dict] = dataclasses.field(default_factory=list)  # Same work and author, but the AI named on it changed.
     gaps: list[str] = dataclasses.field(default_factory=list)
-
-
-# A partial clone would otherwise download every old file it's asked about.
-OFFLINE = {**os.environ, "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
 
 
 def git(repo: Path, *args: str, limit: int = 180) -> str:
@@ -118,19 +115,28 @@ def words(line: str) -> set[str]:
 
 class History:
     def __init__(self, repo: Path) -> None:
-        self.reader = subprocess.Popen(["git", "cat-file", "--batch"], cwd=repo, env=OFFLINE, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.repo = repo
+        self.reader = self.open()
         self.unread = 0
-        self.now: set[str] = set()
-        self.blobs: set[str] = set()
-        rules = []
-        for row in git(repo, "ls-tree", "-r", "HEAD").splitlines():
-            meta, _, path = row.partition("\t")
-            self.now.add(unquoted(path))
-            self.blobs.add(meta.split()[2])
-            if rules_owner(path):
-                rules.append(meta.split()[2])
-        self.rules_now = {plain(line) for blob in rules for line in self.text(blob).splitlines()}
+        # What's here now is the working folder, not the last commit. A file deleted and not committed yet is gone too.
+        self.missing = set(map(unquoted, git(repo, "ls-files", "-d").splitlines()))
+        self.untracked = [unquoted(p) for p in git(repo, "ls-files", "-o", "--exclude-standard").splitlines()]
+        here = {unquoted(path): meta.split()[1] for meta, _, path in (row.partition("\t") for row in git(repo, "ls-files", "-s").splitlines())}
+        here = {path: blob for path, blob in here.items() if path not in self.missing}
+        self.now, self.blobs = here.keys() | set(self.untracked), set(here.values())
+        self.rules_now = {plain(line) for path in self.now if rules_owner(path) for line in self.current(path, here.get(path, "")).splitlines()}
+
+    def open(self) -> subprocess.Popen:
+        return subprocess.Popen(["git", "cat-file", "--batch"], cwd=self.repo, env=OFFLINE, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def current(self, path: str, blob: str = "") -> str:
+        """A file as it is on disk, or as git has it when a sparse checkout left it out."""
+        file = self.repo / path
+        try:
+            return file.read_text(encoding="utf-8", errors="replace") if file.stat().st_size < 2_000_000 else ""
+        except OSError:
+            return self.text(blob) if blob else ""
 
     def text(self, blob: str) -> str:
         """One stored file, or nothing when this copy of the repo doesn't have it."""
@@ -140,6 +146,9 @@ class History:
         head = self.reader.stdout.readline().split()
         if len(head) != 3:
             self.unread += 1
+            if not head:  # In a partial clone git quits at a file it would have to download.
+                self.close()
+                self.reader = self.open()
             return ""
         body = self.reader.stdout.read(int(head[2]) + 1)
         return body.decode("utf-8", "replace") if head[1] == b"blob" else ""
@@ -152,7 +161,7 @@ class History:
 
     def lost_rules(self, before: str, after: str) -> tuple[list[str], int]:
         """Rule lines a commit took out that no rules file has now, and how many more it only reworded."""
-        old, new = self.text(before).splitlines(), self.text(after).splitlines() if after else []
+        old, new = before.splitlines(), after.splitlines()
         kept, was = {plain(line) for line in new}, {plain(line) for line in old}
         added = [words(line) for line in new if plain(line) not in was]
         lost, reworded = [], 0
@@ -167,24 +176,46 @@ class History:
         return lost, reworded
 
 
-def judged(history: History, report: Report, commit: dict, change: tuple[str, str, str, str, int, int], fresh: int) -> None:
+@dataclasses.dataclass
+class Change:
+    status: str  # D deleted, M edited, R renamed and edited, A anything new
+    path: str
+    old: list[str]  # One blob for each parent, so a merge has two.
+    new: str
+    added: int
+    cut: int
+    to: str = ""
+
+
+def lines_of(text: str) -> set[str]:
+    """The lines that tell one file from another. Brackets and blanks are in all of them."""
+    every = {line.strip() for line in text.splitlines()} - {""}
+    return {line for line in every if len(line) >= 8} or every
+
+
+def judged(history: History, report: Report, commit: dict, change: Change, landed: Callable[[], set[str]]) -> None:
     """One file one commit deleted or cut. Anything still in the repo is counted, not listed.
-    fresh: lines the same commit put into new files. When they cover the cut, the code was split out, not lost."""
-    status, path, blob, new, added, cut = change
+    landed: the lines that commit's other files have after it, to tell code that moved from code that's lost."""
+    path, added, cut = change.path, change.added, change.cut
     sha, who = commit["sha"], commit["who"]
     before = f"{sha[:10]}^" if sha else "HEAD"
-    owner, gone = rules_owner(path), status == "D"
+    owner, gone = rules_owner(path), change.status == "D"
     if gone and sha and path in history.now:
         report.back += 1
         return
-    if gone and sha and blob in history.blobs:
+    if gone and sha and change.old[0] in history.blobs:
         report.moved += 1
         return
     name = Path(path).stem.lower()
     said = bool(SAID_SO.search(commit["message"])) or (gone and len(name) > 3 and name in commit["message"].lower())
+    was, *others = map(history.text, change.old)
+    for other in others:  # In a merge, a line only counts as lost when both sides had it.
+        both = set(other.splitlines())
+        was = "\n".join(line for line in was.splitlines() if line in both)
+    now = "" if gone else history.text(change.new) if sha else history.current(change.to or path)
     sample: list[str] = []
     if owner:
-        sample, reworded = history.lost_rules(blob, "" if gone else new)
+        sample, reworded = history.lost_rules(was, now)
         report.reworded += reworded
         if not sample:
             report.moved += gone
@@ -195,78 +226,104 @@ def judged(history: History, report: Report, commit: dict, change: tuple[str, st
         kind = "rules-deleted" if gone else "rules-cut"
         severity = ("medium" if said else "high") if gone or other or len(sample) >= MANY_RULES else "low" if said else "medium"
         summary = f"{'Deleted' if gone else 'Cut lines from'} {whose}{by}. {len(sample)} rule {'line isn' if len(sample) == 1 else 'lines aren'}'t in any rules file now"
-    elif fresh >= 0.7 * cut:
-        report.moved += 1
-        return
-    elif gone and is_test_path(path):
-        kind, severity, summary = "test-deleted", "low" if said else "high", "Deleted a test file"
-    elif gone:
-        if said:
+    elif gone or (cut - added >= BIG_CUT and cut >= 3 * max(added, 1) and not said):
+        if gone and said and not is_test_path(path):
             report.said_code += 1
             return
-        kind, severity, summary = "file-deleted", "medium", "Deleted a file"
-    elif cut - added >= BIG_CUT and cut >= 3 * max(added, 1) and not said:
-        kind, severity, summary = "big-cut", "medium", f"Took out {cut:,} lines and put back {added:,}"
+        lost = lines_of(was) - lines_of(now)
+        if lost and len(lost & landed()) >= 0.6 * len(lost):
+            report.moved += 1
+            return
+        if gone and is_test_path(path):
+            kind, severity, summary = "test-deleted", "low" if said else "high", "Deleted a test file"
+        elif gone:
+            kind, severity, summary = "file-deleted", "medium", "Deleted a file"
+        else:
+            kind, severity, summary = "big-cut", "medium", f"Took out {cut:,} lines and put back {added:,}"
     else:
         return
     summary += "." if said else ", and the commit message doesn't mention it."
     if not sha:
         summary = summary.replace(", and the commit message doesn't mention it.", ". It isn't committed yet, so it can still be put back.")
-    target = shlex.quote(f"{before}:{path}") if gone else f"{sha[:10] or 'HEAD'} -- {shlex.quote(path)}"
-    look = f"git show {target}" if gone or sha else f"git diff {target}"
+    whole = gone or change.status == "R"
+    target = shlex.quote(f"{before}:{path}") if whole else f"{sha[:10] or 'HEAD'} -- {shlex.quote(path)}"
+    look = f"git show {target}" if whole or sha else f"git diff {target}"
     report.removals.append(Removal(kind, severity, path, sha[:10] or "uncommitted", commit["date"], commit["subject"], who,
                                    said, len(sample) if owner else cut, summary, look, [s[:200] for s in sample[:5]]))
 
 
-RAW = re.compile(r"^:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*\t(.+)$")
-
-
-def new_lines(block: str) -> int:
-    """Lines one commit put into files that didn't exist before."""
-    fresh = {raw[4] for raw in map(RAW.match, block.splitlines()) if raw and raw[3] == "A"}
-    rows = (row.split("\t", 2) for row in block.splitlines() if not row.startswith(":") and row.count("\t") >= 2)
-    return sum(int(plus) for plus, _, path in rows if path in fresh and plus.isdigit())
-
-
-def changes(block: str) -> list[tuple[str, str, str, str, int, int]]:
-    """(status, path, old blob, new blob, lines added, lines cut) for every deleted or edited file in one commit."""
+def changes(block: str) -> list[Change]:
+    """Every file one commit touched, from git's raw and numstat rows. A merge row starts with a colon for each parent
+    and lists only what matches neither side, so what one branch already did isn't blamed on the merge."""
     counts: dict[str, tuple[int, int]] = {}
     files = []
     for row in block.splitlines():
-        raw = RAW.match(row)
-        if raw:
-            files.append((raw[3], raw[4], raw[1], raw[2]))
-        elif row.count("\t") >= 2:
-            plus, minus, path = row.split("\t", 2)
-            counts[path] = (int(plus) if plus.isdigit() else 0, int(minus) if minus.isdigit() else 0)
-    return [(status, unquoted(path), old, new, *counts.get(path, (0, 0))) for status, path, old, new in files if status in "DM"]
+        head, _, path = row.partition("\t")
+        if row.startswith(":"):
+            parents = len(head) - len(head.lstrip(":"))
+            fields = head[parents:].split(" ")
+            blobs, letters = fields[parents + 1:2 * parents + 2], set(re.sub(r"\d", "", fields[-1]))
+            files.append((letters.pop() if len(letters) == 1 else "A", path, blobs))
+        elif "\t" in path:
+            minus, _, name = path.partition("\t")
+            counts[name] = (int(head) if head.isdigit() else 0, int(minus) if minus.isdigit() else 0)
+    found = []
+    for status, path, blobs in files:
+        path, _, to = path.partition("\t")
+        found.append(Change(status, unquoted(path), blobs[:-1], blobs[-1], *counts.get(path, (0, 1)), unquoted(to)))
+    return found
 
 
-def worth_judging(change: tuple[str, str, str, str, int, int]) -> bool:
-    status, path, _, _, added, cut = change
-    return bool(cut) and worth_reading(path) and (status == "D" or cut - added >= BIG_CUT or rules_owner(path) is not None)
+def worth_judging(change: Change) -> bool:
+    rules, merge = rules_owner(change.path) is not None, len(change.old) > 1
+    if change.status == "D":
+        return worth_reading(change.path) and bool(change.cut)
+    if change.status == "M" and not merge:
+        return worth_reading(change.path) and bool(change.cut) and (rules or change.cut - change.added >= BIG_CUT)
+    return rules and change.status in "MR"
 
 
 def read(repo: Path, most: int, since: str | None) -> Report:
-    report, history = Report(), History(repo)
+    report = Report()
+    if not run_git(repo, ["rev-parse", "--verify", "-q", "HEAD"]):
+        report.gaps.append("Nothing is committed yet, so there's no history to check")
+        return report
+    repo = Path(git(repo, "rev-parse", "--show-toplevel").rstrip("\n"))
+    history = History(repo)
     span = [f"{since}..HEAD"] if since else ["HEAD"]
-    report.commits_total = int(git(repo, "rev-list", "--count", "--no-merges", *span))
-    log = git(repo, "log", "--no-merges", f"-n{most}", "-M", "--abbrev=40", "--raw", "--numstat", "--no-ext-diff",
-              "--format=%x1e%H%x1f%cs%x1f%an <%ae>%x1f%s%x1f%B%x1f", *span)
+    report.commits_total = int(git(repo, "rev-list", "--count", *span))
+    walk = ["log", "-c", f"-n{most}", "--abbrev=40", "--raw", "--no-ext-diff", "--format=%x1e%H%x1f%cs%x1f%an <%ae>%x1f%s%x1f%B%x1f"]
+    try:
+        log = git(repo, *walk, "-M", "--numstat", *span)
+    except RuntimeError:  # Counting lines and matching renames needs every old file. A partial clone doesn't have them.
+        log = git(repo, *walk, "--no-renames", *span)
+        report.gaps.append("This copy leaves out old files, so lines cut from code weren't counted, and a renamed file can look deleted")
+
+    def judge(commit: dict, block: str) -> None:
+        files = changes(block)
+        kept: set[str] | None = None
+
+        def landed() -> set[str]:
+            nonlocal kept
+            if kept is None:
+                texts = [history.text(c.new) if commit["sha"] else history.current(c.to or c.path) for c in files if c.status != "D"]
+                texts += [] if commit["sha"] else [history.current(path) for path in history.untracked[:500]]
+                kept = set().union(*map(lines_of, texts))
+            return kept
+
+        for change in filter(worth_judging, files):
+            judged(history, report, commit, change, landed)
+
     for entry in log.split("\x1e")[1:]:
         sha, date, author, subject, message, block = entry.split("\x1f", 5)
         report.commits_read += 1
-        commit = {"sha": sha, "date": date, "subject": subject, "message": message,
-                  "who": ai_families(f"Author: {author}\n{message}") or ["Unmarked"]}
-        for change in filter(worth_judging, changes(block)):
-            judged(history, report, commit, change, new_lines(block))
-    pending = {"sha": "", "date": "", "subject": "", "message": "", "who": ["Uncommitted"]}
-    block = git(repo, "diff", "HEAD", "-M", "--abbrev=40", "--raw", "--numstat", "--no-ext-diff")
-    for change in filter(worth_judging, changes(block)):
-        judged(history, report, pending, change, new_lines(block))
+        judge({"sha": sha, "date": date, "subject": subject, "message": message,
+               "who": ai_families(f"Author: {author}\n{message}") or ["Unmarked"]}, block)
+    judge({"sha": "", "date": "", "subject": "", "message": "", "who": ["Uncommitted"]},
+          git(repo, "diff", "HEAD", "-M", "--abbrev=40", "--raw", "--numstat", "--no-ext-diff"))
     history.close()
     if history.unread:
-        report.gaps.append(f"{history.unread:,} old files aren't in this copy of the repo, so their rules couldn't be compared. A full clone has them")
+        report.gaps.append(f"{history.unread:,} old files aren't in this copy of the repo, so what was in them couldn't be compared. A full clone has them")
     if report.commits_read < report.commits_total:
         report.gaps.append(f"Read the newest {report.commits_read:,} of {report.commits_total:,} commits. Use `--commits {report.commits_total}` for all of them")
     if git(repo, "rev-parse", "--is-shallow-repository").strip() == "true":
@@ -287,12 +344,21 @@ def outside_the_branch(repo: Path, report: Report) -> None:
         fields = dict(row.partition(" ")[::2] for row in block.splitlines())
         if "prunable" in fields:
             report.gone_worktrees.append(f"`{fields.get('worktree', '?')}` ({fields.get('branch', 'no branch').replace('refs/heads/', 'branch ')})")
-    kept = set(git(repo, "log", "--branches", "--remotes", "--tags", "HEAD", "--format=%at %an").splitlines())
-    form = "--format=%h%x1f%cs%x1f%at %an%x1f%s"
-    for row in git(repo, "log", "--no-merges", "--reflog", form, "--not", "--branches", "--remotes", "--tags", "HEAD", limit=6).splitlines():
-        short, date, key, subject = row.split("\x1f", 3)
-        if key not in kept and not subject.startswith(("index on ", "WIP on ", "untracked files on ")):
-            report.loose.append(f"`{short}` {date}: {md_code_span(subject)}")
+    form = "--format=%x1e%h%x1f%cs%x1f%at %an%x1f%T%x1f%s%x1f%an <%ae>%x1f%B"
+    kept = {}
+    for row in git(repo, "log", "--branches", "--remotes", "--tags", "HEAD", form).split("\x1e")[1:]:
+        short, _, key, tree, _, author, message = row.split("\x1f", 6)
+        kept[key] = (short, tree, author, message)
+    for row in git(repo, "log", "--no-merges", "--reflog", form, "--not", "--branches", "--remotes", "--tags", "HEAD", limit=6).split("\x1e")[1:]:
+        short, date, key, tree, subject, author, message = row.split("\x1f", 6)
+        if key not in kept:
+            if not subject.startswith(("index on ", "WIP on ", "untracked files on ")):
+                report.loose.append(f"`{short}` {date}: {md_code_span(subject)}")
+            continue
+        now, same, signed, words_now = kept[key]
+        was, names = ai_families(f"Author: {author}\n{message}"), ai_families(f"Author: {signed}\n{words_now}")
+        if same == tree and was and set(was) != set(names):
+            report.relabelled.append({"commit": now, "before": short, "was": was, "now": names, "subject": subject})
 
 
 def markdown(repo: Path, report: Report, most: int) -> str:
@@ -321,6 +387,10 @@ def markdown(repo: Path, report: Report, most: int) -> str:
             out.append("")
     if len(report.removals) > most:
         out += [f"{len(report.removals) - most:,} more not shown. Use `--max {len(report.removals)}` for all of them.", ""]
+    if report.relabelled:
+        out += ["## The AI Named on a Commit Was Changed", "", "Same work, committed again with a different name on it. Find out who really wrote it before picking an auditor.", "",
+                *[f"- `{r['commit']}` {md_code_span(r['subject'])} says {'/'.join(r['now']) or 'no AI'} now. `{r['before']}` said {'/'.join(r['was'])}." for r in report.relabelled[:20]],
+                *([f"- {len(report.relabelled) - 20:,} more"] if len(report.relabelled) > 20 else []), ""]
     if report.gone_worktrees:
         out += ["## Worktree Folders That Are Gone", "", "Git still lists these, but the folder isn't there. Anything uncommitted in them is lost.", "",
                 *[f"- {w}" for w in report.gone_worktrees], ""]
