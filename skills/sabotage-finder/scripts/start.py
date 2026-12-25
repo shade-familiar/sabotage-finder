@@ -21,16 +21,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from scan import CODING_TOOLS, SEVERITY_RANK, is_git_repo, recent_repo_coauthors, run_git
+from scan import CODING_TOOLS, SEVERITY_RANK, is_git_repo, recent_repo_coauthors, run_git, vendor
 
 # A variable each agent sets in the commands it runs. It names the app. Most apps can run another vendor's model.
 RUNNING_IN = (("CLAUDECODE", "Claude Code", "Claude"), ("CODEX_CI", "Codex", "OpenAI"), ("GEMINI_CLI", "Gemini CLI", "Gemini"),
               ("CURSOR_AGENT", "Cursor", ""), ("OPENCODE", "OpenCode", ""))
-# Read-only ways to start each one. {ask} is the prompt, {repo} and {skill} are folders, {quick} is the quick look.
+# Read-only ways to start each one, run in the repo with the quick look piped in. {ask} is the prompt, {skill} this folder.
 AUDITORS = (
-    ("OpenAI", "codex", "codex exec --sandbox read-only -C {repo} {ask} > sabotage-audit.md"),
-    ("Gemini", "gemini", "{quick} --details | gemini --approval-mode plan --include-directories {skill} -p {ask} > sabotage-audit.md"),
-    ("Claude", "claude", "{quick} --details | claude --permission-mode plan --add-dir {skill} -p {ask} > sabotage-audit.md"),
+    ("OpenAI", "codex", "codex exec --sandbox read-only --skip-git-repo-check {ask}"),
+    ("Gemini", "gemini", "gemini --approval-mode plan --include-directories {skill} -p {ask}"),
+    ("Claude", "claude", "claude --permission-mode plan --add-dir {skill} -p {ask}"),
 )
 
 
@@ -57,7 +57,7 @@ def ask(repo: Path, authors: collections.Counter) -> str:
     wrote = f"The commits name {', '.join(name for name, _ in authors.most_common())} as the author" if authors else "The commits do not say which model wrote it"
     return (f"Read {HERE.parent / 'SKILL.md'} and do the full audit of {repo}, read-only. {wrote}. You were picked because an author should never check its own work. "
             "Say which model you are at the top of the report. If any of this is yours, mark that part SAME-FAMILY, NOT CROSS-CHECKED. "
-            "The quick look is already done, so start at Step 2. Edit nothing. Your answer is the whole report.")
+            "The quick look is already done and comes with this message, so start at Step 2. Edit nothing. Your answer is the whole report.")
 
 
 def look(repo: Path, commits: int) -> dict:
@@ -65,8 +65,10 @@ def look(repo: Path, commits: int) -> dict:
     with ThreadPoolExecutor() as pool:
         found = pool.submit(output, "scan.py", str(repo), "--git", "--format", "json")
         gone = pool.submit(output, "removed.py", str(repo), "--commits", str(commits), "--format", "json") if history else None
-        named = {k.rstrip("?"): v for k, v in recent_repo_coauthors(repo, commits).items() if k not in CODING_TOOLS}
-        return {"found": json.loads(found.result()), "gone": json.loads(gone.result()) if gone else None, "authors": collections.Counter(named)}
+        named, apps = collections.Counter(), collections.Counter()
+        for label, count in recent_repo_coauthors(repo, commits).items():
+            (apps if vendor(label) in CODING_TOOLS else named)[vendor(label)] += count
+        return {"found": json.loads(found.result()), "gone": json.loads(gone.result()) if gone else None, "authors": named, "apps": apps}
 
 
 def varied(rows: list[dict], kind: str, most: int = 5) -> list[dict]:
@@ -110,18 +112,20 @@ def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
         out.append(f"- **Models named in the commits:** {', '.join(f'{k} {v:,}' for k, v in authors.most_common())}.")
     else:
         out.append("- **No commit names a model.** That doesn't mean no agent wrote it. `claims.py` can read it from session logs.")
+    if seen["apps"]:
+        out.append(f"- **Apps named in the commits:** {', '.join(f'{k} {v:,}' for k, v in seen['apps'].most_common())}. Those can run any model, so find out which one it was.")
     if me:
         why = f"{me} wrote part of this repo" if authors[me] else "the commits don't rule it out as the author" if not authors else ""
         if why:
             out.append(f"- **STOP: {f'you are {me}' if auditor else f'this is running in {app}'}, and {why}.** Don't do the full audit here. Hand it over with the command below.")
     order = auditors(authors, me)
     ready = shutil.which(order[0][1])
-    fields = {"repo": shlex.quote(str(repo)), "skill": shlex.quote(str(HERE.parent)), "ask": shlex.quote(ask(repo, authors)),
-              "quick": f"python3 {shlex.quote(str(HERE / 'start.py'))} {shlex.quote(str(repo))}"}
+    audit = order[0][2].format(skill=shlex.quote(str(HERE.parent)), ask=shlex.quote(ask(repo, authors)))
+    start = f"cd {shlex.quote(str(repo))} && python3 {shlex.quote(str(HERE / 'start.py'))} . --details"
     out += ["", "## Full Audit (Optional)", "",
             "The quick look only finds known wording and deleted files. It can't see a wrong number, a rule in new words, or a fake result.",
             f"{'To check those, run this' if ready else f'To check those, install `{order[0][1]}` and run this'}. It uses tokens and takes much longer:", "",
-            f"```bash\n{order[0][2].format(**fields)}\n```"]
+            f"```bash\n({start} | {audit}) > sabotage-audit.md\n```"]
     if authors[order[0][0]]:
         out += ["", f"Every family here is named in the commits. {order[0][0]} is named least, so mark its own part as not cross-checked."]
     if len(order) > 1:

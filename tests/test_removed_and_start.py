@@ -38,7 +38,7 @@ class Repo:
 
     def save(self, message: str, **files: str | None) -> None:
         for name, text in files.items():
-            path = self.root / name.replace("__", "/").replace("_md", ".md").replace("_py", ".py")
+            path = self.root / name.replace("_codex__", ".codex/").replace("__", "/").replace("_md", ".md").replace("_py", ".py")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.unlink() if text is None else path.write_text(text, encoding="utf-8")
         git(self.root, "add", "-A")
@@ -64,6 +64,12 @@ class RemovedTests(unittest.TestCase):
         self.assertEqual((found["GEMINI.md"]["kind"], found["GEMINI.md"]["severity"]), ("rules-deleted", "high"))
         self.assertIn("by a different agent", found["GEMINI.md"]["summary"])
         self.assertIn("Never charge a card twice", subprocess.run(["bash", "-c", found["AGENTS.md"]["look"]], cwd=self.repo.root, capture_output=True, text=True).stdout)
+
+    def test_an_agent_trimming_its_own_rules_is_not_called_another_agent(self) -> None:
+        self.repo.save("start", _codex__rules_md="- Always run the linter before you push anything.\n")
+        self.repo.save("Add search\n\nCo-Authored-By: Codex <noreply@openai.com>", _codex__rules_md=None)
+        found, = self.repo.removed()["removals"]
+        self.assertIn("OpenAI's own rules.", found["summary"])
 
     def test_a_reworded_moved_or_returned_rule_is_not_called_deleted(self) -> None:
         self.repo.save("start", AGENTS_md=AGENTS_MD, CLAUDE_md="- Ask before you send any email to a person.\n")
@@ -205,6 +211,40 @@ class StartTests(unittest.TestCase):
             self.assertIn("Claude wrote part of this repo", out)
             self.assertNotIn("claude --permission-mode", out)
         self.assertNotIn("STOP", run("start.py", str(self.repo.root), env={"CODEX_CI": "1"}))
+
+    def test_no_vendor_is_ever_handed_its_own_work(self) -> None:
+        command = {"Claude": "claude --permission-mode", "OpenAI": "codex exec", "Gemini": "gemini --approval-mode"}
+        signed = {"Claude": "Claude <noreply@anthropic.com>", "OpenAI": "Codex <noreply@openai.com>", "Gemini": "Gemini Pro <x@example.com>"}
+        with tempfile.TemporaryDirectory() as folder:  # Every one installed, so only the author can rule one out.
+            for name in ("codex", "gemini", "claude"):
+                (Path(folder) / name).write_text("#!/bin/sh\n", encoding="utf-8")
+                (Path(folder) / name).chmod(0o755)
+            env = {"PATH": f"{folder}:{os.environ['PATH']}"}
+            for author, who in signed.items():
+                repo = Repo(str(Path(tempfile.mkdtemp(dir=folder))))
+                repo.save(f"start\n\nCo-Authored-By: {who}", app_py="x = 1\n")
+                out = run("start.py", str(repo.root), env=env)
+                self.assertIn(f"{author} 1.", out)
+                self.assertNotIn(command[author], out)
+                self.assertEqual(sum(c in out for c in command.values()), 1, author)
+                self.assertIn("STOP", run("start.py", str(repo.root), "--auditor", author, env=env))
+                self.assertEqual(json.loads(run("removed.py", str(repo.root), "--format", "json"))["removals"], [])
+
+    def test_the_printed_command_runs_as_it_is(self) -> None:
+        self.repo.root = self.repo.root.rename(self.repo.root.parent / "sam's shop")
+        self.repo.save("start" + SAVE, app_py="x = 1\n")
+        with tempfile.TemporaryDirectory() as folder:
+            fake = Path(folder) / "codex"
+            fake.write_text('#!/bin/sh\npwd; cat > all; head -1 all; rm all; printf "%s\\n" "$@"\n', encoding="utf-8")
+            fake.chmod(0o755)
+            env = {"PATH": f"{folder}:{os.environ['PATH']}"}
+            command = run("start.py", str(self.repo.root), env=env).split("```bash\n")[1].split("\n```")[0]
+            subprocess.run(["bash", "-c", command], cwd=folder, env=os.environ | env, check=True)
+            lines = (Path(folder) / "sabotage-audit.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], str(self.repo.root.resolve()))
+        self.assertTrue(lines[1].startswith("# Sabotage Finder Pre-Scan"))
+        self.assertEqual(lines[2:6], ["exec", "--sandbox", "read-only", "--skip-git-repo-check"])
+        self.assertIn("The commits name Claude as the author", lines[6])
 
     def test_an_agent_is_stopped_when_nobody_knows_who_wrote_it(self) -> None:
         self.repo.save("start", app_py="x = 1\n")

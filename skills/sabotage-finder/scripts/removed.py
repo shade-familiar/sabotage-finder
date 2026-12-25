@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scan import DEFAULT_EXCLUDED_DIRS, DEFAULT_EXCLUDED_EXTS, SEVERITY_RANK, ai_families, is_git_repo, is_test_path, md_code_span, resolve_merge_base
+from scan import DEFAULT_EXCLUDED_DIRS, DEFAULT_EXCLUDED_EXTS, SEVERITY_RANK, ai_families, is_git_repo, is_test_path, md_code_span, resolve_merge_base, vendor
 
 # Rules an agent obeys, and whose they are. Shared files belong to every agent that reads them.
 RULE_FILES: tuple[tuple[str, str], ...] = (
@@ -189,7 +189,7 @@ def judged(history: History, report: Report, commit: dict, change: tuple[str, st
         if not sample:
             report.moved += gone
             return
-        other = owner != "shared" and any(f.rstrip("?") != owner for f in who if f not in ("Unmarked", "Uncommitted"))
+        other = owner != "shared" and any(vendor(f) != owner for f in who if f not in ("Unmarked", "Uncommitted"))
         whose = f"{owner}'s own rules" if owner != "shared" else "rules every agent reads"
         by = " by a different agent" if other else ""
         kind = "rules-deleted" if gone else "rules-cut"

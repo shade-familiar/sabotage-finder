@@ -637,6 +637,12 @@ def ai_families(text: str) -> list[str]:
     return found
 
 
+def vendor(label: str) -> str:
+    """One word for a label from ai_families: "Codex / OpenAI" is OpenAI, "Gemini / Google" is Gemini."""
+    name = label.rstrip("?")
+    return "OpenAI" if name == "Codex / OpenAI" else name.split(" / ")[0]
+
+
 @dataclasses.dataclass
 class Finding:
     file: str
