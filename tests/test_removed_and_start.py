@@ -210,7 +210,9 @@ class StartTests(unittest.TestCase):
             self.assertIn("STOP", out)
             self.assertIn("Claude wrote part of this repo", out)
             self.assertNotIn("claude --permission-mode", out)
-        self.assertNotIn("STOP", run("start.py", str(self.repo.root), env={"CODEX_CI": "1"}))
+        out = run("start.py", str(self.repo.root), env={"CODEX_CI": "1"})
+        self.assertNotIn("STOP", out)
+        self.assertIn("OpenAI isn't named in the commits", out)
 
     def test_no_vendor_is_ever_handed_its_own_work(self) -> None:
         command = {"Claude": "claude --permission-mode", "OpenAI": "codex exec", "Gemini": "gemini --approval-mode"}

@@ -48,8 +48,9 @@ def current_app() -> tuple[str, str]:
 
 
 def auditors(authors: collections.Counter, me: str) -> list[tuple[str, str, str]]:
-    """Who can check this, best first: named least in the commits, then installed here. Never the one asking."""
-    ranked = sorted((a for a in AUDITORS if a[0] != me), key=lambda a: (authors[a[0]], not shutil.which(a[1])))
+    """Who can check this, best first: named least in the commits, then installed here. Never the one asking, unless
+    the commits name somebody else."""
+    ranked = sorted((a for a in AUDITORS if a[0] != me or (authors and not authors[me])), key=lambda a: (authors[a[0]], not shutil.which(a[1])))
     return [a for a in ranked if not authors[a[0]]] or ranked[:1]
 
 
@@ -116,7 +117,9 @@ def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
         out.append(f"- **Apps named in the commits:** {', '.join(f'{k} {v:,}' for k, v in seen['apps'].most_common())}. Those can run any model, so find out which one it was.")
     if me:
         why = f"{me} wrote part of this repo" if authors[me] else "the commits don't rule it out as the author" if not authors else ""
-        if why:
+        if not why:
+            out.append(f"- **{me} isn't named in the commits,** so it can do the full audit.")
+        else:
             out.append(f"- **STOP: {f'you are {me}' if auditor else f'this is running in {app}'}, and {why}.** Don't do the full audit here. Hand it over with the command below.")
     order = auditors(authors, me)
     ready = shutil.which(order[0][1])
