@@ -1423,7 +1423,7 @@ def format_markdown(
             lines.append(f"- **Recent 200 commits AI co-authors:** {rfam_str}")
 
         source_map = blame_families or repo_families
-        ai_only = {k: v for k, v in source_map.items() if k not in ("Unmarked", "Uncommitted", "Untracked")}
+        ai_only = {k: v for k, v in source_map.items() if k not in ("Unmarked", "Uncommitted", "Untracked") and not k.startswith("Unknown")}
         if ai_only:
             named = ", ".join(sorted(ai_only, key=lambda k: -ai_only[k]))
             lines.append(

@@ -189,9 +189,9 @@ Gemini CLI and most open-weight models already save it. When a log has none, the
 Fair question. An agent could skip the skill, water it down, or go easy on itself.
 
 - **It doesn't get to check itself.** The quick look says **STOP** when the agent running it is named in your commits, or when the commits name nobody. It hands you a command for another one.
-- **Changing the name on a commit doesn't hide it.** If a commit was redone to name a different AI, your copy of the repo still remembers the old one, and the quick look shows it.
+- **Changing the name on a commit doesn't hide it.** If a commit was redone to name a different AI, the copy of the repo where that happened still remembers the old one, and the quick look shows it. A fresh clone doesn't, so run it where the work was done.
 - **The quick look isn't AI.** It's a script you can run yourself in a terminal, with no agent involved.
-- **You can check the skill wasn't edited.** Compare your copy with a fresh one. No output means nobody touched it:
+- **You can check the skill wasn't edited.** Compare your copy with a fresh one. No output means every file says the same thing:
 
 ```bash
 git clone --depth 1 https://github.com/shade-familiar/sabotage-finder.git /tmp/fresh-sabotage-finder

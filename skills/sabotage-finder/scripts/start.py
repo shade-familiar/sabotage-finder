@@ -32,6 +32,7 @@ AUDITORS = (
     ("Gemini", "gemini", "gemini --approval-mode plan --include-directories {skill} -p {ask}"),
     ("Claude", "claude", "claude --permission-mode plan --add-dir {skill} -p {ask}"),
 )
+MOST = 2000  # Commits to check for deleted work.
 
 
 def output(script: str, *args: str) -> str:
@@ -67,7 +68,7 @@ def look(repo: Path, commits: int) -> dict:
         found = pool.submit(output, "scan.py", str(repo), "--git", "--format", "json")
         gone = pool.submit(output, "removed.py", str(repo), "--commits", str(commits), "--format", "json") if history else None
         named, apps = collections.Counter(), collections.Counter()
-        for label, count in recent_repo_coauthors(repo, commits).items():
+        for label, count in recent_repo_coauthors(repo, 1_000_000_000).items():  # All of them. An old author is still one.
             (apps if vendor(label) in CODING_TOOLS else named)[vendor(label)] += count
         lost = json.loads(gone.result()) if gone else None
         for change in lost["relabelled"] if lost else ():  # A name that was swapped out still counts as an author.
@@ -87,7 +88,7 @@ def many(n: int, thing: str) -> str:
     return f"{n:,} {thing}{'' if n == 1 else 's'}"
 
 
-def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
+def summary(repo: Path, seen: dict, took: float, auditor: str, commits: int) -> str:
     found, gone, authors = seen["found"], seen["gone"], seen["authors"]
     hits = sorted(found["findings"], key=lambda f: (-SEVERITY_RANK[f["severity"]], f["file"], f["line"]))
     removed = gone["removals"] if gone else []
@@ -97,11 +98,11 @@ def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
     head = f"{head} to check first" if head else "Nothing obvious turned up"
     if not (high or lost) and (hits or removed):
         head += f", but there {'is' if len(hits) + len(removed) == 1 else 'are'} {many(len(hits) + len(removed), 'smaller thing')} to look at"
-    commits = f" and {many(gone['commits_read'], 'commit')}" if gone else ""
-    out = [f"# Quick Look: {repo.name}", "", f"**{head}.** Read {many(found['files_scanned'], 'file')}{commits} in {many(round(took), 'second')}, with no AI.", ""]
+    history = f" and {many(gone['commits_read'], 'commit')}" if gone else ""
+    out = [f"# Quick Look: {repo.name}", "", f"**{head}.** Read {many(found['files_scanned'], 'file')}{history} in {many(round(took), 'second')}, with no AI.", ""]
     for title, rows, line in (
         ("Hits", varied(high or hits, "rule_id"), lambda f: f"`{f['file']}:{f['line']}` {f['summary']}"),
-        ("Deleted work", varied(lost or removed, "path"), lambda r: f"`{r['path']}` ({r['commit']}, {'/'.join(r['who'])}) {r['summary']}"),
+        ("Deleted work", varied(lost or removed, "path"), lambda r: f"`{r['path']}` ({'not committed yet' if r['commit'] == 'uncommitted' else r['commit'] + ', ' + '/'.join(r['who'])}) {r['summary']}"),
     ):
         if rows:
             total = len(hits) if title == "Hits" else len(removed)
@@ -127,10 +128,12 @@ def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
             out.append(f"- **{me} isn't named in the commits,** so it can do the full audit.")
         else:
             out.append(f"- **STOP: {f'you are {me}' if auditor else f'this is running in {app}'}, and {why}.** Don't do the full audit here. Hand it over with the command below.")
+    elif app:
+        out.append(f"- **This is running in {app}, which can use any model.** An agent should run this again with `--auditor` and its own family before going further.")
     order = auditors(authors, me)
     ready = shutil.which(order[0][1])
     audit = order[0][2].format(skill=shlex.quote(str(HERE.parent)), ask=shlex.quote(ask(repo, authors)))
-    start = f"cd {shlex.quote(str(repo))} && python3 {shlex.quote(str(HERE / 'start.py'))} . --details"
+    start = f"cd {shlex.quote(str(repo))} && python3 {shlex.quote(str(HERE / 'start.py'))} . --details{f' --commits {commits}' if commits != MOST else ''}"
     out += ["", "## Full Audit (Optional)", "",
             "The quick look only finds known wording and deleted files. It can't see a wrong number, a rule in new words, or a fake result.",
             f"{'To check those, run this' if ready else f'To check those, install `{order[0][1]}` and run this'}. It uses tokens and takes much longer:", "",
@@ -146,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("path", nargs="?", default=".", type=Path, help="The repo to look at")
     parser.add_argument("--auditor", choices=[a[0] for a in AUDITORS], default="", help="The model family you are, if you're an agent and this can't tell")
-    parser.add_argument("--commits", type=int, default=2000, help="Newest commits to check for deleted work (default: 2000)")
+    parser.add_argument("--commits", type=int, default=MOST, help=f"Newest commits to check for deleted work (default: {MOST})")
     parser.add_argument("--details", action="store_true", help="Print both full reports, to hand to the auditor")
     args = parser.parse_args(argv)
     repo = args.path.resolve()
@@ -161,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         began = time.monotonic()
         seen = look(repo, args.commits)
-        print(summary(repo, seen, max(1, time.monotonic() - began), args.auditor), end="")
+        print(summary(repo, seen, max(1, time.monotonic() - began), args.auditor, args.commits), end="")
         return 0
     except RuntimeError as error:
         print(f"error: {error}", file=sys.stderr)
