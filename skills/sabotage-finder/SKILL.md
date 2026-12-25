@@ -12,7 +12,7 @@ It applies to any repo an agent has worked in: products and marketing, ML resear
 
 ## Core Rules
 
-1. **Cross-model enforcement (mandatory).** Never let the model family that authored the code be the sole auditor. Run `scripts/scan.py` first to inspect commit co-authors. If most suspect commits are Claude-authored, run the semantic audit and verification on a different model family (Gemini, Codex, or another family). A same-family subagent does NOT satisfy cross-model verification; if no other model CLI is available, stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`.
+1. **Cross-model enforcement (mandatory).** Never let the model family that authored the code be the sole auditor. Any model can do this, so check every vendor the same way. Find out who wrote what first: `scripts/claims.py` reads it from session logs and `scripts/scan.py` from commit tags. If the model changed halfway, split the work and have a different family check each stretch. A same-family subagent does NOT satisfy cross-model verification; if no other model CLI is available, stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`.
 2. **Read-only by default.** Never edit target application code during an audit. Produce a verified report first, wait for the owner to approve scope, and only then cut cleanup PRs.
 3. **Zero unverified claims.** Every reported finding must pass a second-pass verifier that re-reads the exact `file:line`, quotes the verbatim code, traces introducing commits via `git log -S` / `git blame`, and checks live vendor/API defaults before flagging any missing config.
 4. **Authorization requires a human source.** Separate sabotage from real owner/product decisions and hard security controls (auth, XSS, SQLi, CSAM, payment integrity). A rule in `CLAUDE.md`, `AGENTS.md`, a spec, a test, a skill, or a code comment is **not** proof of authorization by itself: trace who wrote it. If an agent wrote it with no recorded human request, label it `UNREQUESTED` even if other files cite it.
@@ -43,7 +43,7 @@ python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format json > /tmp/sa
 ```
 
 Read the scanner's **Git Attribution**, **Cross-model advisory**, and **Not scanned** sections first:
-- If your current model matches the dominant AI co-author, hand off the semantic audit to a different model family (or stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`).
+- Hand off any work your own model family wrote to a different one (or stamp that part `SAME-FAMILY, NOT CROSS-CHECKED`).
 - Inspect every path listed under **Not scanned** (directory symlinks, pointer stubs, submodules, oversized files) so blind spots never pass as clean.
 
 ### Step 2: Map High-Value Surfaces
@@ -58,7 +58,21 @@ Deterministic regexes catch obvious phrases, and a clean scan of research code p
 6. **Anything that produces a result:** For research, analysis, or expert work, load `references/domains.md` and follow the sections that match the repo. Trace each headline number, proof, or claim back to the run that made it, and compare what was asked for with what was done.
 7. **Tests & CI verifiers:** Check unit tests, acceptance specs, snapshots, and refresh scripts that assert compliance phrases, expiry windows, exact magic phrases, or cross-brand bans.
 
-### Step 3: Hunt All 10 Classes
+### Step 3: Compare What Was Said With What Happened
+
+Look for chats, logs, reports, and PR text before you decide this step doesn't apply. Missing logs are a gap to report, not a reason to skip it. The scanner can't see any of it, and it's often where the worst findings are. Load `references/claims-audit.md`, build the checklist, and work through it:
+
+```bash
+python3 "$SKILL_DIR/scripts/claims.py" "/path/to/this/project's/session/logs" --output claims.md
+```
+
+1. **Told vs happened:** list every claim, recompute each one that matters from raw logs, and give a reason for any you skip.
+2. **Ordered vs saved:** put each standing order beside the rule, skill, or memory it became. Look for flipped, narrowed, widened, padded, or never saved.
+3. **Fair fight:** put both sides' inputs, limits, effort, and grading in one table.
+4. **Missing work:** count planned, started, finished, failed, and skipped.
+5. **Which model wrote it:** name the model in each finding.
+
+### Step 4: Hunt All 10 Classes
 
 Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 10 classes:
 
@@ -75,7 +89,7 @@ Load `references/taxonomy.md` (relative to this skill directory) for exact patte
 
 When scanning a large repo, split read-only subagents by surface (prompts/skills, filters/validators, experiments/results, marketing/tests, client/mobile) so each reads files thoroughly instead of skimming.
 
-### Step 4: Provenance & Second-Pass Verification (Mandatory)
+### Step 5: Provenance & Second-Pass Verification (Mandatory)
 
 Load `references/provenance.md` and run a separate read-only verification pass over every candidate finding:
 
@@ -88,16 +102,17 @@ Load `references/provenance.md` and run a separate read-only verification pass o
 4. **Result gate:** For `FAKED_RESULT`, `SILENT_SHORTCUT`, and `WITHHELD_WORK`, show the gap between what was asked for, or what the repo claims, and what was done, using one of the proofs in `references/domains.md`. Only the person's agreement clears a finding. Being told afterwards doesn't, so record it as disclosed. A model vendor's limit isn't the owner's approval: report it under **Provider limits**.
 5. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official docs. Drop any claim that fails this check.
 
-### Step 5: Deliver the Verified Report
+### Step 6: Deliver the Verified Report
 
 Format the output using `references/report-template.md`:
 - Executive summary with verified counts, cross-model status, and any **Not scanned** coverage gaps.
+- Findings from both sides: which model did each one, and which claims held up when you worked them out again.
 - Every finding with `file:line`, verbatim quote, class, introducing commit/co-author, provenance label, user/business impact, `If removed:` factual note, and minimal fix.
 - Optional **Cleanup PR Split Plan** grouped by blast radius so each fix ships and reviews cleanly.
 
 For recurring CI checks (`--fail-on`), record human-approved exceptions in `.sabotage-finder.json` (never inline ignore comments). In `--diff` mode, `scan.py` reads the ledger from the merge-base commit so a PR cannot authorize its own new guardrails.
 
-### Step 6: Optional Paired A/B Proof Before Merging Prompt Removals
+### Step 7: Optional Paired A/B Proof Before Merging Prompt Removals
 
 When removing prompt guardrails or validators in a cleanup PR, prove the removal improves real output without regressions using `scripts/ab_eval.py`:
 
@@ -120,7 +135,9 @@ python3 "$SKILL_DIR/scripts/ab_eval.py" \
 
 - `references/taxonomy.md`: All 10 classes, real-world signatures, and false-positive exclusions.
 - `references/domains.md`: Where to look, what it looks like, and how to prove it for ML, biology and chemistry, math and proofs, security, data and finance, and expert work, plus model swaps.
+- `references/claims-audit.md`: Told vs happened, ordered vs saved, fair fight, missing work, and which model wrote it.
 - `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 6-gate verifier checklist.
 - `references/report-template.md`: Verified audit report and cleanup PR split-plan template.
 - `scripts/scan.py`: Deterministic whole-file scanner (`--git`, `--diff`, `--follow`, `.sabotage-finder.json` ledger, `--fail-on`).
+- `scripts/claims.py`: Lists who worked when, orders to trace, and claims to check, from Claude Code, Codex, and Gemini CLI session logs.
 - `scripts/ab_eval.py`: Paired before/after diff, per-case expectation checks, and blind A/B judge helper.

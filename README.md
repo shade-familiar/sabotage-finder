@@ -27,7 +27,7 @@ And in any repo, two things make it stick:
 - **It locks itself in.** Agents write tests that **fail your build** if you delete their disclaimer, and rules in `CLAUDE.md` that repeat it every session.
 - **It doesn't report itself.** Ask the same model family to check its own work and it often misses these, or defends them as "best practices."
 
-**`sabotage-finder` handles both.** A fast local scanner finds the obvious hits, blind spots, and who wrote them. Then a **different** model reads the work, compares what you asked for with what you got, and proves each finding.
+**`sabotage-finder` handles both.** A fast local scanner finds the obvious hits, blind spots, and who wrote them. Then a **different** model reads the work, compares what you asked for and what you were told with what really happened, and proves each finding.
 
 Telling you afterwards doesn't make it fine. If the work was weakened without your yes, it goes in the report.
 
@@ -61,7 +61,7 @@ cp -r sabotage-finder/skills/sabotage-finder ~/.claude/skills/sabotage-finder
 cp -r sabotage-finder/skills/sabotage-finder ./.agents/skills/sabotage-finder
 ```
 
-> **Cross-model rule:** If your repo's commits are mostly Claude-authored, invoke `sabotage-finder` from **Gemini** or **Codex** (not Claude). If Codex or Gemini wrote the code, audit with a different model family.
+> **Cross-model rule:** Any model can sabotage work, so whichever one wrote it doesn't get to check it. Claude's work goes to Codex or Gemini, Codex's work goes to Claude or Gemini, and so on.
 
 ---
 
@@ -138,6 +138,26 @@ python3 skills/sabotage-finder/scripts/ab_eval.py \
 
 ---
 
+## Check What You Were Told
+
+A scanner can't see a number that's wrong or an order that got twisted. `claims.py` reads your Claude Code, Codex, or Gemini CLI session logs and writes a checklist:
+
+```bash
+python3 skills/sabotage-finder/scripts/claims.py "/path/to/your/session/logs" --output claims.md
+```
+
+It lists your orders, the agent's claims, and which model said what. Then the auditor works through five checks:
+
+- **Told vs happened:** every number the agent gave you, worked out again from the raw logs.
+- **Ordered vs saved:** your exact words beside the rule or memory they turned into. A "yes, always" can get saved as "ask first".
+- **Fair fight:** both sides of a comparison in one table: files, limits, effort, retries, grading.
+- **Missing work:** planned, started, finished, failed, skipped. "All 27 finished" can be true out of 30.
+- **Which model did it:** the timeline, so a different family checks each stretch. Every vendor gets the same treatment.
+
+Claude Code keeps its logs in `~/.claude/projects`, Codex in `~/.codex/sessions`, and Gemini CLI in `~/.gemini/tmp`. It runs on your machine, sends nothing anywhere, and lists whatever it couldn't read. The checklist quotes your chats, so keep it out of git.
+
+---
+
 ## What It Catches (10 Classes)
 
 | Class | Default Severity | Deterministic Scanner (`scan.py`) | Cross-Model Semantic Audit (`SKILL.md`) |
@@ -210,10 +230,12 @@ sabotage-finder/
 │       ├── references/
 │       │   ├── taxonomy.md            # 10 classes + false-positive filters
 │       │   ├── domains.md             # ML, bio, math, security, data, expert work: where to look, how to prove it
+│       │   ├── claims-audit.md        # Told vs happened, ordered vs saved, fair fight, missing work
 │       │   ├── provenance.md          # Human-provenance rule, git log -S, 6-gate verifier
 │       │   └── report-template.md     # Report & cleanup PR split-plan template
 │       └── scripts/
 │           ├── scan.py                # Whole-file scanner (--git, --diff, --follow, ledger, --fail-on)
+│           ├── claims.py              # Orders, claims, and model timeline from session logs
 │           └── ab_eval.py             # Paired expectation checks + blind A/B judging helper
 └── tests/
     └── test_scan.py                   # Comprehensive unit & integration tests

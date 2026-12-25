@@ -575,13 +575,65 @@ POSITIVE_ASSERT_RE = re.compile(
     re.IGNORECASE,
 )
 
-COAUTHOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("Claude", re.compile(r"(Co-Authored-By:|Generated\s+with|Author:).*?(Claude|Anthropic)", re.IGNORECASE)),
-    ("Codex / OpenAI", re.compile(r"(Co-Authored-By:|Generated\s+with|Author:).*?(Codex|OpenAI|ChatGPT)", re.IGNORECASE)),
-    ("Gemini / Google", re.compile(r"(Co-Authored-By:|Generated\s+with|Author:).*?(Gemini|Antigravity)", re.IGNORECASE)),
-    ("Cursor", re.compile(r"(Co-Authored-By:|Generated\s+with|Author:).*?Cursor", re.IGNORECASE)),
-    ("Copilot", re.compile(r"(Co-Authored-By:|Generated\s+with|Author:).*?Copilot", re.IGNORECASE)),
+# Commit lines that say who wrote a change. Anchored, so "Not-Author: Claude" or a mention in prose isn't one.
+ATTRIBUTION = re.compile(
+    r"^[^\w\n]*(?P<kind>(?:co-authored|co-developed|assisted|generated)[- ]by:|generated\s+with|author:)[ \t]*(?P<value>.+)$",
+    re.IGNORECASE | re.MULTILINE,
 )
+_MODEL_WORDS = (
+    r"(?:[\s\-_/.:]*(?:code|cli|ai|agent|assistant|bot|coder|coding|opus|sonnet|haiku|fable|mythos|sol|astra|luna|terra|pro|flash|ultra"
+    r"|nano|mini|lite|air|max|plus|turbo|thinking|preview|instruct|large|medium|small|[a-z]?\d[\w.]*|\[bot\]|\([^)]*\d[^)]*\)))"
+)
+_GITHUB_BOT = r"(?:\d+\+)?{}@users\.noreply\.github\.com"
+# label, the names it signs with, the addresses only its bot uses, and whether the bare name is also a person's name.
+AI_FAMILIES: tuple[tuple[str, str, str, bool], ...] = (
+    ("Claude", r"claude|anthropic", r"noreply@anthropic\.com|" + _GITHUB_BOT.format(r"claude\[bot\]"), True),
+    ("Codex / OpenAI", r"codex|openai|chatgpt|gpt", r"(?:codex|noreply)@openai\.com|" + _GITHUB_BOT.format(r"chatgpt-codex-connector\[bot\]"), False),
+    ("Gemini / Google", r"(?:google\s+)?gemini|google-labs-jules|jules", _GITHUB_BOT.format(r"(?:google-labs-jules|gemini-code-assist)\[bot\]"), True),
+    ("Grok / xAI", r"grok|xai", r"(?:grok|noreply)@x\.ai", False),
+    ("DeepSeek", r"deepseek", r"noreply@deepseek\.com", False),
+    ("Qwen", r"qwen|qwq", r"noreply@qwen\.ai|qwen-coder@alibabacloud\.com", False),
+    ("Kimi / Moonshot", r"kimi|moonshot", r"(?:kimi|noreply)@(?:moonshot\.(?:cn|ai)|kimi\.com)", True),
+    ("GLM / Z.ai", r"glm|zhipu|z\.ai", r"noreply@(?:z\.ai|zhipuai\.cn)", False),
+    ("MiniMax", r"minimax", r"noreply@minimax\.(?:io|chat)", False),
+    ("Mistral", r"mistral|devstral|codestral|magistral", r"(?:vibe|noreply)@mistral\.ai", True),
+    ("Llama / Meta", r"(?:meta\s+)?llama", r"noreply@llama\.com", False),
+    ("Devin", r"devin(?:-ai(?:-integration)?)?", _GITHUB_BOT.format(r"devin-ai-integration\[bot\]"), True),
+    ("Cursor", r"cursor(?:\s*agent|agent)?", r"cursoragent@cursor\.com", False),
+    ("Copilot", r"(?:github\s+)?copilot(?:-swe-agent)?", r"copilot@github\.com|" + _GITHUB_BOT.format(r"copilot"), False),
+    ("Antigravity", r"(?:google\s+)?antigravity", r"noreply@antigravity\.google", False),
+    ("Windsurf", r"windsurf", r"(?:agent|noreply)@windsurf\.com", False),
+    ("Aider", r"aider", r"(?:aider|noreply)@aider\.chat", False),
+    ("Amp", r"amp|ampcode", r"amp@ampcode\.com", False),
+    ("OpenCode", r"opencode", r"noreply@opencode\.ai", False),
+    ("OpenHands", r"openhands", r"openhands@all-hands\.dev", False),
+)
+# These say which app ran, not which model. The model behind them still has to be found.
+CODING_TOOLS = frozenset({"Devin", "Cursor", "Copilot", "Antigravity", "Windsurf", "Aider", "Amp", "OpenCode", "OpenHands"})
+_COMPILED_FAMILIES = tuple(
+    (label, re.compile(rf"(?:{names})(?P<rest>{_MODEL_WORDS}*)", re.IGNORECASE), re.compile(mail, re.IGNORECASE), person)
+    for label, names, mail, person in AI_FAMILIES
+)
+
+
+def ai_families(text: str) -> list[str]:
+    """Which AI vendors a commit names. "Claude?" means the name alone, with an address that isn't the bot's, so it may be a person."""
+    found: list[str] = []
+    for line in ATTRIBUTION.finditer(text):
+        value = re.sub(r"\[([^\]]+)\]\((?:[^)]*)\)", r"\1", line["value"])
+        name, _, address = value.partition("<")
+        name, address = name.strip(" \t\"'`*_.,"), address.strip(" >")
+        for label, names, mail, person in _COMPILED_FAMILIES:
+            named = names.fullmatch(name) or names.fullmatch(re.sub(r"\s*\([^)]*\)$", "", name))
+            if mail.fullmatch(address) or (named and (named["rest"] or not person or not address)):
+                sure = label
+            elif named:
+                sure = f"{label}?"
+            else:
+                continue
+            if sure not in found:
+                found.append(sure)
+    return found
 
 
 @dataclasses.dataclass
@@ -1213,17 +1265,17 @@ def enrich_with_git_blame(repo: Path, findings: list[Finding], max_blame: int = 
     def get_commit_info(sha: str) -> tuple[str, str, str, list[str]]:
         if sha in commit_cache:
             return commit_cache[sha]
-        raw = run_git(repo, ["show", "-s", "--format=%an%n%cs%n%s%n%B", sha])
+        raw = run_git(repo, ["show", "-s", "--format=%an <%ae>%n%cs%n%s%n%B", sha])
         if not raw:
             info = ("unknown", "", "", ["Unmarked"])
             commit_cache[sha] = info
             return info
         parts = raw.splitlines()
-        author = parts[0] if len(parts) > 0 else "unknown"
+        signed = parts[0] if parts else "unknown"
+        author = signed.partition(" <")[0]
         date = parts[1] if len(parts) > 1 else ""
         subject = parts[2] if len(parts) > 2 else ""
-        full_text = f"Author: {author}\n" + "\n".join(parts[3:])
-        families = [label for label, pat in COAUTHOR_PATTERNS if pat.search(full_text)]
+        families = ai_families(f"Author: {signed}\n" + "\n".join(parts[3:]))
         if not families:
             families = ["Unmarked"]
         info = (author, date, subject, families)
@@ -1278,16 +1330,14 @@ def enrich_with_git_blame(repo: Path, findings: list[Finding], max_blame: int = 
 def recent_repo_coauthors(repo: Path, limit: int = 200) -> dict[str, int]:
     if not is_git_repo(repo):
         return {}
-    out = run_git(repo, ["log", f"-n{limit}", "--format=Author: %an%n%B%x1e"])
+    out = run_git(repo, ["log", f"-n{limit}", "--format=Author: %an <%ae>%n%B%x1e"])
     if not out:
         return {}
     counts: Counter[str] = Counter()
     for msg in out.split("\x1e"):
         if not msg.strip():
             continue
-        for label, pat in COAUTHOR_PATTERNS:
-            if pat.search(msg):
-                counts[label] += 1
+        counts.update(ai_families(msg))
     return dict(counts)
 
 
@@ -1343,10 +1393,16 @@ def format_markdown(
         source_map = blame_families or repo_families
         ai_only = {k: v for k, v in source_map.items() if k not in ("Unmarked", "Uncommitted", "Untracked")}
         if ai_only:
-            dominant = max(ai_only.items(), key=lambda kv: kv[1])[0]
+            named = ", ".join(sorted(ai_only, key=lambda k: -ai_only[k]))
             lines.append(
-                f"- **Cross-model advisory:** Dominant AI co-author is **{dominant}**. Run the semantic audit and second-pass verification on a **different model family**."
+                f"- **Cross-model advisory:** Tagged commits came from **{named}**. Have a **different model family** audit and verify each one's work. "
+                "A commit with no tag can still be an agent's, so check session logs with `claims.py`."
             )
+            tools = ", ".join(sorted(CODING_TOOLS & set(ai_only)))
+            if tools:
+                lines.append(f"- **Find the model behind:** {tools}. That names the app, not the model it ran.")
+            if any(label.endswith("?") for label in ai_only):
+                lines.append("- **A name with a ? may be a person's.** The commit has the name but not the bot's own address. Check who it was.")
 
     if gaps.has_any():
         lines.append("")

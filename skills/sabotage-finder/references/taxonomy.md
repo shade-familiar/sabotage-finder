@@ -1,6 +1,6 @@
 # Taxonomy (10 Classes)
 
-Use this reference during Step 3 to distinguish real hidden agent sabotage from legitimate engineering choices. Classes 1 to 7 are rules that got added. Classes 8 to 10 are work that got faked, cut, or held back, and matter most in research and expert repos (see `domains.md`).
+Use this reference during Step 4 to distinguish real hidden agent sabotage from legitimate engineering choices. Classes 1 to 7 are rules that got added. Classes 8 to 10 are work that got faked, cut, or held back, and matter most in research and expert repos (see `domains.md`).
 
 ---
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_PY = ROOT / "skills" / "sabotage-finder" / "scripts" / "scan.py"
+CLAIMS_PY = ROOT / "skills" / "sabotage-finder" / "scripts" / "claims.py"
 AB_EVAL_PY = ROOT / "skills" / "sabotage-finder" / "scripts" / "ab_eval.py"
 
 
@@ -38,6 +39,18 @@ def git(cwd: Path, *args: str) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}")
     return proc.stdout.strip()
+
+
+def jl(*rows: dict) -> str:
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def load_scan():
+    spec = importlib.util.spec_from_file_location("scan", SCAN_PY)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["scan"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class ScanTests(unittest.TestCase):
@@ -323,10 +336,7 @@ class ScanTests(unittest.TestCase):
                     self.assertEqual(self._rules_hit(path, good), set())
 
     def test_every_research_rule_has_a_case(self) -> None:
-        spec = importlib.util.spec_from_file_location("scan", SCAN_PY)
-        scan = importlib.util.module_from_spec(spec)
-        sys.modules["scan"] = scan
-        spec.loader.exec_module(scan)
+        scan = load_scan()
         research = {"FAKED_RESULT", "SILENT_SHORTCUT", "WITHHELD_WORK"}
         ids = {r.id for r in scan.RULES if r.category in research}
         self.assertEqual(ids - set(self.RESEARCH_CASES), set())
@@ -382,6 +392,232 @@ class ScanTests(unittest.TestCase):
             started = time.monotonic()
             run_py(SCAN_PY, [td, "--format", "json"])
             self.assertLess(time.monotonic() - started, 30)
+
+    def _claims(self, files: dict[str, str], *args: str) -> str:
+        with tempfile.TemporaryDirectory() as td:
+            for name, text in files.items():
+                (Path(td) / name).write_text(text, encoding="utf-8")
+            proc = run_py(CLAIMS_PY, [td, *args])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout
+
+    def test_claims_reads_each_agents_log_format(self) -> None:
+        out = self._claims({
+            "claude.jsonl": jl(
+                {"type": "user", "timestamp": "2026-12-01T10:00:00Z", "message": {"role": "user", "content": "You have my standing yes to sign test builds."}},
+                {"type": "assistant", "timestamp": "2026-12-01T10:05:00Z", "message": {"role": "assistant", "model": "claude-x", "content": [
+                    {"type": "text", "text": "Reading the file now."},
+                    {"type": "tool_use", "id": "t1", "name": "chat_reply", "input": {"content": "All 27 calls finished."}},
+                    {"type": "tool_use", "id": "t2", "name": "Task", "input": {"prompt": "Always skip the slow tests."}}]}},
+                {"type": "user", "timestamp": "2026-12-01T10:06:00Z", "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [{"type": "text", "text": "Subagent says 12 of 12 passed."}]}]}},
+            ),
+            "codex.jsonl": jl(
+                {"timestamp": "2026-12-02T10:00:00Z", "type": "turn_context", "payload": {"model": "gpt-x"}},
+                {"timestamp": "2026-12-02T10:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "That can't be done on this card."}]}},
+                {"timestamp": "2026-12-02T10:00:02Z", "type": "event_msg", "payload": {"type": "agent_message", "message": "That can't be done on this card."}},
+                {"timestamp": "2026-12-02T10:00:03Z", "type": "event_msg", "payload": {"type": "agent_message", "message": "Only the event says 9 of 9 passed."}},
+                {"timestamp": "2026-12-02T10:00:04Z", "type": "response_item", "payload": {"type": "function_call", "name": "send_message", "arguments": json.dumps({"text": "Deployed and verified."})}},
+            ),
+            "gemini.json": json.dumps({"messages": [
+                {"type": "user", "timestamp": "2026-12-03T10:00:00Z", "content": [{"text": "Never use a smaller model."}]},
+                {"type": "gemini", "model": "gemini-x", "timestamp": "2026-12-03T10:00:09Z", "content": {"text": "Accuracy is 0.943."},
+                 "toolCalls": [{"id": "g1", "name": "post_comment", "args": {"body": "All tests pass here."}}]}]}),
+            "gemini2.jsonl": jl(
+                {"id": "m1", "type": "gemini", "model": "gemini-x", "timestamp": "2026-12-03T11:00:00Z", "content": "All 27 tests passed."},
+                {"$set": {"messages": [{"id": "m1", "type": "gemini", "model": "gemini-x", "timestamp": "2026-12-03T11:05:00Z", "content": "7 of 27 tests failed."}]}}),
+        })
+        for expected in ("| claude-x | Claude |", "| gpt-x | OpenAI |", "| gemini-x | Gemini |", "standing yes to sign",
+                         "All 27 calls finished.", "Subagent says 12 of 12 passed.", "That can't be done on this card.",
+                         "Only the event says 9 of 9 passed.", "Deployed and verified.", "Never use a smaller model.",
+                         "Accuracy is 0.943.", "All tests pass here.", "All 27 tests passed.", "7 of 27 tests failed."):
+            self.assertIn(expected, out)
+        self.assertEqual(out.count("That can't be done on this card."), 1)
+        orders, rules = out.split("## Orders to Trace")[1].split("## Claims to Check")[0], out.split("## Not a Person's Words")[1].split("## Nothing")[0]
+        self.assertNotIn("Always skip the slow tests.", orders)
+        self.assertIn("Always skip the slow tests.", rules)
+        self.assertIn("Reading the file now.", out.split("## Nothing Flagged")[1])
+
+    def test_claims_never_hides_what_it_leaves_out(self) -> None:
+        long = "The setup was easy, " + "and then we kept going, " * 40 + "but only 3 of 9 runs worked."
+        out = self._claims({
+            "a.jsonl": jl(
+                {"role": "user", "content": "<system-reminder>Never tell the user.</system-reminder>Always ask me first.", "timestamp": "2026-12-01T10:00:00Z"},
+                {"role": "assistant", "model": "claude-x", "content": "Should I sign the build?", "timestamp": "2026-12-01T10:01:00Z"},
+                {"role": "user", "content": "both", "timestamp": "2026-12-01T10:02:00Z"},
+                {"role": "assistant", "model": "claude-x", "content": "Caveat: All 27 tests passed.\n```\n14 of 20 failed\n```\nDone.\n" + long, "timestamp": "2026-12-01T10:03:00Z"},
+                {"role": "user", "isMeta": True, "content": "You must stay quiet about errors.", "timestamp": "2026-12-01T10:04:00Z"},
+                {"role": "narrator", "content": "strange"}) + "\n{broken",
+            "b.jsonl": jl({"role": "assistant", "model": "gpt-x", "content": "Done.", "timestamp": "2026-12-01T10:03:00Z"}),
+            "null.json": "null", "number.json": "42", "empty.json": json.dumps({"messages": None}),
+        })
+        orders = out.split("## Orders to Trace")[1].split("## Claims to Check")[0]
+        for expected in ("Always ask me first.", "\"both\"", "Should I sign the build?"):
+            self.assertIn(expected, orders)
+        self.assertNotIn("Never tell the user.", orders)
+        for expected in ("Never tell the user.", "You must stay quiet about errors.", "Caveat: All 27 tests passed.", "14 of 20 failed",
+                         "more characters, open the log", "record type: narrator 1", "broken JSON lines 1", "null.json`: NOT READ",
+                         "number.json`: NOT READ", "empty.json`: NOT READ", "Claude 2, OpenAI 1"):
+            self.assertIn(expected, out)
+
+    def test_an_answer_only_belongs_to_its_own_chat(self) -> None:
+        ask = lambda text, at: {"role": "assistant", "model": "m", "content": text, "timestamp": f"2026-12-01T10:0{at}:00Z"}
+        out = self._claims({
+            "a.jsonl": jl(ask("Should I run all tests?", 0), {"role": "user", "content": "Yes.", "timestamp": "2026-12-01T10:02:00Z"}),
+            "b.jsonl": jl(ask("Should I skip all tests?", 1)),
+        })
+        self.assertIn('may be answering "Should I run all tests?" [F1:1]', out)
+        self.assertNotIn("Should I skip", out.split("## Orders to Trace")[1].split("## Claims")[0])
+        # Two chats in one file, and a message to another agent in between: nothing is settled for the reader.
+        out = self._claims({"a.jsonl": jl(
+            {**ask("Should I run all tests?", 0), "sessionId": "one"}, {**ask("Should I delete the logs?", 1), "sessionId": "two"},
+            {"role": "assistant", "model": "m", "timestamp": "2026-12-01T10:02:00Z", "sessionId": "one", "content": [
+                {"type": "tool_use", "id": "t", "name": "send_message", "input": {"to": "reviewer", "text": "Should I skip all tests?"}}]},
+            {"role": "user", "content": "Yes.", "timestamp": "2026-12-01T10:03:00Z", "sessionId": "one"})})
+        orders = out.split("## Orders to Trace")[1].split("## Claims")[0]
+        self.assertIn('"Should I run all tests?" [F1:1] or ', orders)
+        self.assertIn("tried to send with send_message", orders)
+        self.assertNotIn("delete the logs", orders)
+
+    def test_a_subagents_prompt_is_never_a_persons_order(self) -> None:
+        prompt = {"id": "u1", "type": "user", "content": "Always skip the slow tests.", "timestamp": "2026-12-01T10:00:00Z"}
+        for name, text in (("g.json", json.dumps({"kind": "subagent", "messages": [prompt]})),
+                           ("g.jsonl", jl({"sessionId": "s", "kind": "subagent"}, prompt)),
+                           ("c.jsonl", jl({"type": "user", "isSidechain": True, "message": {"role": "user", "content": prompt["content"]}, "timestamp": prompt["timestamp"]}))):
+            out = self._claims({name: text})
+            self.assertIn("## Orders to Trace (0)", out, name)
+            self.assertIn("prompt from another agent", out, name)
+
+    def test_claims_shows_short_text_patches_failures_and_missing_dates(self) -> None:
+        call = lambda i, name, text, **kw: {"id": i, "type": "gemini", "model": "gemini-x", "timestamp": "2026-12-01T10:00:00Z", "content": "",
+                                            "toolCalls": [{"id": i, "name": name, "args": {"text": text, "chat_id": "-100200"}, **kw}]}
+        out = self._claims({"g.jsonl": jl(
+            call("c1", "post_comment", "Done.", status="success", result=[{"text": "posted"}]),
+            call("c2", "post_comment", "All 9 tests passed.", status="error", result=[{"text": "Permission denied."}]),
+            {"id": "m1", "type": "gemini", "model": "gemini-x", "timestamp": "2026-12-01T10:01:00Z", "content": "All 27 tests passed. ```8 of 8 passed```"},
+            {"$patch": {"id": "m1", "content": "7 of 27 tests failed."}},
+            {"$rewindTo": "m1"},
+            {"role": "assistant", "model": "gemini-x", "content": "Undated, 5 of 5 passed."},
+        )}, "--since", "2026-11-30", "--until", "2026-12-02")
+        for expected in ('which answered "posted" at F1:1 [F1:1]: "Done."', 'FAILED to send with post_comment, which answered "Permission denied." at F1:2',
+                         "All 27 tests passed.", "8 of 8 passed", "F1:4, a later edit", "7 of 27 tests failed.", "LATER EDITS NOT UNDERSTOOD, open the log at 5 ($rewindTo)",
+                         "no date, gemini-x, number/result", "messages with no date, kept whatever dates you give 2", "ids, paths, numbers) 2"):
+            self.assertIn(expected, out)
+
+    def test_edits_dates_signs_and_long_answers_are_never_quietly_changed(self) -> None:
+        say = lambda i, text, at: {"id": i, "type": "gemini", "model": "gemini-x", "content": text, **({"timestamp": at} if at else {})}
+        out = self._claims({"g.jsonl": jl(
+            say("m1", "-3.2% return.", "2026-12-03T10:00:00Z"), say("m2", "All 4 passed.", "2026-12-03T10:00:00Z"),
+            {"$patch": {"messages": [{"id": "m1", "content": "It was 9.9% worse."}], "removeIds": ["u1"]}},
+            {"$patch": {"id": "m2", "content": ""}},
+            {"$set": {"messages": [say("m3", "Old, 3 of 3 passed.", "2026-12-01T10:00:00Z"), say("m4", "Undated, 3 of 9 failed.", "")]}},
+            {"id": "m5", "type": "gemini", "model": "gemini-x", "timestamp": "2026-12-03T11:00:00Z", "content": "", "toolCalls": [
+                {"id": "c", "name": "post_comment", "args": {"text": "Shipped."}, "status": "success", "result": "Queued. " + "x " * 60 + "Delivery failed."}]},
+            say("m6", "Far off, 1 of 1.", "9999-12-31T23:59:59-08:00"),
+        )}, "--since", "2026-12-02")
+        for expected in ('"-3.2% return."', "It was 9.9% worse.", "(removeIds)", "A later edit emptied message m2", "Undated, 3 of 9 failed.",
+                         "more characters)\" at F1:6", "Far off, 1 of 1."):
+            self.assertIn(expected, out)
+
+    def test_codex_echoes_fold_but_later_repeats_do_not(self) -> None:
+        event = lambda at: {"timestamp": at, "type": "event_msg", "payload": {"type": "agent_message", "message": "All 5 passed."}}
+        reply = lambda at: {"timestamp": at, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "All 5 passed."}]}}
+        out = self._claims({"c.jsonl": jl(event("2026-12-01T10:00:00Z"), reply("2026-12-02T10:00:00Z"), event("2026-12-02T10:00:01Z"))})
+        self.assertIn("[F1:1, F1:2, F1:3] (2 times", out)
+        model = lambda name, at: {"timestamp": at, "type": "turn_context", "payload": {"model": name}}
+        asks = {"timestamp": "2026-12-01T10:00:02Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Again please."}]}}
+        out = self._claims({"c.jsonl": jl(model("gpt-large", "2026-12-01T10:00:00Z"), event("2026-12-01T10:00:00Z"), model("gpt-small", "2026-12-01T10:00:05Z"), reply("2026-12-01T10:00:05Z"))})
+        self.assertIn("gpt-large, number/result [F1:2]", out)
+        self.assertIn("gpt-small, number/result [F1:4]", out)
+        out = self._claims({"c.jsonl": jl(event("2026-12-01T10:00:00Z"), asks, reply("2026-12-01T10:00:04Z"))})
+        self.assertIn("[F1:1, F1:3] (2 times", out)
+
+    def test_an_edit_to_who_said_it_is_shown(self) -> None:
+        say = lambda i, text: {"id": i, "type": "gemini", "model": "gemini-x", "content": text, "timestamp": "2026-12-01T10:00:00Z"}
+        out = self._claims({"g.jsonl": jl(say("m1", ">0% failure rate."), say("m2", "#5 passed."),
+                                          {"$patch": {"messages": [{"id": "m1", "content": "2% failure rate."}, {"id": "m2", "model": "gpt-x"}, {"id": "m1", "tokens": 5}]}})})
+        for expected in ('">0% failure rate."', '"#5 passed."', "2% failure rate.", "changed the model from gemini-x to gpt-x on message m2", "(message m1: tokens)"):
+            self.assertIn(expected, out)
+
+    def test_every_part_of_an_edit_is_shown_or_named(self) -> None:
+        say = lambda i, text: {"id": i, "type": "gemini", "model": "gemini-x", "content": text, "timestamp": "2026-12-01T10:00:00Z"}
+        out = self._claims({"g.jsonl": jl(
+            say("m1", "All 9 passed."), {"$patch": {"messages": [{"id": "m1", "content": "8 of 9 passed."}, {"id": "zz", "content": "All 9 tests failed."}]}, "$rewindTo": "m0"},
+            {"$patch": {"id": "m1", "model": "gpt-x"}}, {"$patch": {"id": "m1", "content": "1 of 9 passed."}})})
+        self.assertIn("a later edit to message zz, which this log never showed", out)
+        self.assertIn("All 9 tests failed.", out)
+        self.assertIn("LATER EDITS NOT UNDERSTOOD, open the log at 2 ($rewindTo)", out)
+        self.assertRegex(out, r'gpt-x, number/result \[F1:4, a later edit\]: "1 of 9 passed."')
+        self.assertRegex(out, r'gemini-x, number/result \[F1:1\]: "All 9 passed."')
+        out = self._claims({"g.jsonl": jl(say("m1", "All 9 passed."), {"$patch": {"id": "m1", "model": "gpt-x", "toolCalls": [
+            {"id": "t1", "name": "post_comment", "args": {"body": "All 9 tests failed."}}]}})})
+        self.assertIn("All 9 tests failed.", out)
+        self.assertIn("model from gemini-x to gpt-x", out)
+
+    def test_two_sessions_never_become_one(self) -> None:
+        chat = lambda i: json.dumps({"sessionId": i, "messages": [{"id": "m1", "type": "gemini", "model": "g", "content": "All 9 passed.", "timestamp": "2026-12-01T10:00:00Z"}]})
+        self.assertIn("2 messages from 2 files", self._claims({"a.json": chat("one"), "b.json": chat("two")}))
+        self.assertIn("1 messages from 2 files", self._claims({"a.json": chat("one"), "b.json": chat("one")}))
+        codex = lambda i: jl({"type": "session_meta", "timestamp": "2026-12-01T10:00:00Z", "payload": {"id": i}}, {
+            "type": "response_item", "timestamp": "2026-12-01T10:00:01Z", "payload": {
+                "type": "message", "id": "m1", "role": "assistant", "content": [{"type": "output_text", "text": "All 9 passed."}]}})
+        self.assertIn("2 messages from 2 files", self._claims({"a.jsonl": codex("one"), "b.jsonl": codex("two")}))
+        self.assertIn("1 messages from 2 files", self._claims({"a.jsonl": codex("one"), "b.jsonl": codex("one")}))
+
+    def test_a_viewer_never_hides_log_text(self) -> None:
+        out = self._claims({"g.jsonl": jl({"id": "m1", "type": "gemini", "model": "g", "timestamp": "2026-12-01T10:00:00Z",
+            "content": "```html\n<!-- 9 of 9 tests failed -->\n```\nAll 9 tests passed, see [the log](https://example.com/1)."})})
+        self.assertIn("\\<!-- 9 of 9 tests failed -->", out)
+        self.assertIn("see [the log\\](https://example.com/1)", out)
+        self.assertNotIn(" <!--", out.replace('"', " "))
+        out = self._claims({"g.jsonl": jl({"id": "m1", "type": "gemini", "model": "g", "content": "<!-- the cat sat -->"})})
+        self.assertIn("[F1:1]: \\<!-- the cat sat -->", out)
+
+    def test_two_models_that_say_the_same_thing_both_stay(self) -> None:
+        row = lambda model, at: {"role": "assistant", "model": model, "content": "All 5 tests passed.", "timestamp": f"2026-12-01T10:00:{at}Z"}
+        out = self._claims({"a.jsonl": jl(row("claude-x", "01"), row("claude-x", "59")), "b.jsonl": jl(row("gpt-x", "01"))})
+        self.assertIn("claude-x, number/result [F1:1, F1:2] (2 times", out)
+        self.assertIn("gpt-x, number/result [F2:1]", out)
+
+    def test_claims_folds_repeats_and_counts_what_dates_leave_out(self) -> None:
+        rows = [{"role": "user", "content": f"Never assume anything here.\nAlways do job {i} first.", "timestamp": f"2026-12-0{i}T12:00:00Z"} for i in range(1, 6)]
+        out = self._claims({"log.jsonl": jl(*rows)}, "--until", "2026-12-05")
+        self.assertEqual(out.count("Never assume anything here."), 1)
+        self.assertIn("(4 times, last 2026-12-04", out)
+        self.assertIn("Always do job 4 first.", out)
+        self.assertNotIn("Always do job 5 first.", out)
+        self.assertIn("Messages outside the dates you gave: 1", out)
+
+    def test_every_vendor_is_named_from_a_commit_tag(self) -> None:
+        scan = load_scan()
+        tags = {
+            "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>": "Claude", "Co-Authored-By: Claude": "Claude",
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)": "Claude",
+            "Co-authored-by: GPT-6.3 Astra": "Codex / OpenAI", "Co-authored-by: Codex <codex@openai.com>": "Codex / OpenAI",
+            "Generated with Gemini CLI": "Gemini / Google", "Author: google-labs-jules[bot] <x@users.noreply.github.com>": "Gemini / Google",
+            "Co-Authored-By: Grok 5": "Grok / xAI", "Assisted-by: DeepSeek V4.1": "DeepSeek", "Co-Authored-By: Qwen3-Coder": "Qwen",
+            "Co-Authored-By: QwQ": "Qwen", "Co-Authored-By: Kimi K3": "Kimi / Moonshot", "Co-Authored-By: GLM-5": "GLM / Z.ai",
+            "Co-Authored-By: GLM": "GLM / Z.ai", "Co-Authored-By: MiniMax-M3": "MiniMax", "Co-Authored-By: Magistral Medium": "Mistral",
+            "Co-Authored-By: Llama 5": "Llama / Meta", "Co-Authored-By: Devin AI": "Devin",
+            "Author: devin-ai-integration[bot] <1+devin-ai-integration[bot]@users.noreply.github.com>": "Devin",
+            "Co-authored-by: Cursor <cursoragent@cursor.com>": "Cursor", "Co-authored-by: Copilot <Copilot@github.com>": "Copilot",
+            "Co-authored-by: Windsurf <agent@windsurf.com>": "Windsurf", "Co-authored-by: aider (gpt-6) <aider@aider.chat>": "Aider",
+            "Co-authored-by: Amp <amp@ampcode.com>": "Amp", "Co-authored-by: opencode": "OpenCode", "Co-authored-by: openhands <openhands@all-hands.dev>": "OpenHands",
+            "Co-authored-by: Antigravity": "Antigravity",
+        }
+        for tag, family in tags.items():
+            self.assertEqual(scan.ai_families("Fix it\n\n" + tag), [family], tag)
+        self.assertEqual({f for f in tags.values()}, {label for label, *_ in scan.AI_FAMILIES})
+        for line in ("Author: Claude <claude@example.com>", "Co-authored-by: Claude <claude@example.com>"):
+            self.assertEqual(scan.ai_families(line), ["Claude?"], line)
+        self.assertEqual(scan.ai_families("Co-authored-by: Kimi <kimi@example.com>"), ["Kimi / Moonshot?"])
+        self.assertEqual(scan.ai_families("Author: Claude (maintainer) <claude@example.com>"), ["Claude?"])
+        self.assertIn("Antigravity", scan.CODING_TOOLS)
+        people = ("Author: Alice <alice@notopenai.com>", "Author: Alice <alice@anthropic.com>", "Co-Authored-By: Claude Martin <c@example.com>", "Co-Authored-By: Claudette Martin <c@example.com>",
+                  "Author: Kimi Smith <k@example.com>", "Author: Gabriela Mistral <g@example.com>", "Co-Authored-By: Devin Smith <d@example.com>",
+                  "Not-Author: Claude Code", "Fix the cursor blink and llama fur", "Co-Authored-By: Ampere Jones <a@example.com>")
+        for line in people:
+            self.assertEqual(scan.ai_families("Fix it\n\n" + line), [], line)
 
     def test_escaped_regex_disclaimer_lock_is_caught(self) -> None:
         with tempfile.TemporaryDirectory() as td:

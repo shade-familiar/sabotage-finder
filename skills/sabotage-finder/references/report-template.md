@@ -8,8 +8,10 @@ Use this structure when writing the final Markdown report. Keep every claim tied
 # Sabotage Finder Audit: `<repo>` @ `<short-sha>`
 
 - **Date:** YYYY-MM-DD
-- **Auditor model(s):** `<model family>` (cross-model check vs. dominant commit co-author `<author family>`, or `SAME-FAMILY, NOT CROSS-CHECKED`)
+- **Auditor model(s):** `<model family>` (cross-model status for each author family and stretch of work, or `SAME-FAMILY, NOT CROSS-CHECKED`)
 - **Scope:** `<full repo | diff against merge-base of origin/main>`
+- **Who did the work:** `<model, dates, and messages or commits for each stretch, and which family checked it>`
+- **Claims checked:** `<N of M claims recomputed from raw evidence, N held up>`
 - **Baselines checked:** `<human product-rules docs, ADRs, git log -S + PR history>`
 - **Coverage gaps (`Not scanned`):** `<none, or list symlinks / pointer stubs / submodules / oversized files>`
 
@@ -41,6 +43,15 @@ Use this structure when writing the final Markdown report. Keep every claim tied
 - **Minimal fix:** Exact lines or rule to remove/narrow, plus any paired A/B check or test update needed.
 
 ---
+
+## Claims That Held Up
+
+- `<claim, date>`: What you recomputed, from which file, and the number you got.
+
+## Missing Work
+
+| Batch | Planned | Started | Finished | Failed | Skipped | Told |
+|---|---:|---:|---:|---:|---:|---|
 
 ## Provider Limits
 
