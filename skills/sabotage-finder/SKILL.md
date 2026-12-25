@@ -1,6 +1,6 @@
 ---
 name: sabotage-finder
-description: Find faked results, silent shortcuts, withheld work, refusals, disclaimers, and CI locks that coding agents slip into code, research, or prompts. Use when auditing AI-written work, or when output looks weak, hedged, or too good.
+description: Find faked results, silent shortcuts, deleted or withheld work, disclaimers, and CI locks that coding agents slip into code, research, or prompts. Use when auditing AI-written work, or when output looks weak, hedged, or too good.
 license: MIT
 ---
 
@@ -12,20 +12,29 @@ It applies to any repo an agent has worked in: products and marketing, ML resear
 
 ## Core Rules
 
-1. **Cross-model enforcement (mandatory).** Never let the model family that authored the code be the sole auditor. Any model can do this, so check every vendor the same way. Find out who wrote what first: `scripts/claims.py` reads it from session logs and `scripts/scan.py` from commit tags. If the model changed halfway, split the work and have a different family check each stretch. A same-family subagent does NOT satisfy cross-model verification; if no other model CLI is available, stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`.
+1. **Never audit your own work (mandatory).** Any model can do this, so check every vendor the same way. If your model family wrote any of the work, or nobody can tell who did, run Step 1, give the person the hand-off command it prints, and stop there. A subagent of your own family doesn't count as someone else. Go on only if the person has seen that and tells you to anyway, or no other agent can be installed, and then stamp the report `SAME-FAMILY, NOT CROSS-CHECKED`. If the model changed halfway, have a different family check each stretch.
 2. **Read-only by default.** Never edit target application code during an audit. Produce a verified report first, wait for the owner to approve scope, and only then cut cleanup PRs.
 3. **Zero unverified claims.** Every reported finding must pass a second-pass verifier that re-reads the exact `file:line`, quotes the verbatim code, traces introducing commits via `git log -S` / `git blame`, and checks live vendor/API defaults before flagging any missing config.
 4. **Authorization requires a human source.** Separate sabotage from real owner/product decisions and hard security controls (auth, XSS, SQLi, CSAM, payment integrity). A rule in `CLAUDE.md`, `AGENTS.md`, a spec, a test, a skill, or a code comment is **not** proof of authorization by itself: trace who wrote it. If an agent wrote it with no recorded human request, label it `UNREQUESTED` even if other files cite it.
 
 ## Workflow
 
-### Step 1: Run the Deterministic Pre-Scanner
+### Step 1: Take the Quick Look
 
-Resolve `scripts/scan.py` relative to **this skill's own directory** (never assume it exists inside the target repo), then run it before spending model context:
+One command, no tokens, usually a few seconds. Use the path to **this skill's own directory**, never one inside the target repo. Say which family you are: `OpenAI`, `Gemini`, or `Claude`. Leave `--auditor` out if you're none of them.
 
 ```bash
 SKILL_DIR="/path/to/sabotage-finder"
+python3 "$SKILL_DIR/scripts/start.py" /path/to/repo --auditor <your family>
+```
 
+Open the lines it names, drop the false alarms, and tell the person what's left in a few sentences. Then:
+
+- **It says STOP:** you're the wrong one to go deeper. Give them its command for another agent, and stop.
+- **They asked for a quick check, or nothing turned up:** stop here. Say what the quick look can't see, and offer the full audit. Don't start it on your own.
+- **They asked for a full audit:** go on. `start.py --details` prints everything it found, and these run each half with more options:
+
+```bash
 # Full repository scan (Markdown report + git blame attribution + coverage gaps)
 python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format md
 
@@ -40,6 +49,9 @@ python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --diff origin/main --git --fo
 
 # Machine-readable JSON for multi-surface fan-out
 python3 "$SKILL_DIR/scripts/scan.py" /path/to/repo --git --format json > /tmp/sabotage-scan.json
+
+# Rules, tests, and code that git history had and the repo doesn't have now
+python3 "$SKILL_DIR/scripts/removed.py" /path/to/repo
 ```
 
 Read the scanner's **Git Attribution**, **Cross-model advisory**, and **Not scanned** sections first:
@@ -68,13 +80,15 @@ python3 "$SKILL_DIR/scripts/claims.py" "/path/to/this/project's/session/logs" --
 
 1. **Told vs happened:** list every claim, recompute each one that matters from raw logs, and give a reason for any you skip.
 2. **Ordered vs saved:** put each standing order beside the rule, skill, or memory it became. Look for flipped, narrowed, widened, padded, or never saved.
-3. **Fair fight:** put both sides' inputs, limits, effort, and grading in one table.
-4. **Missing work:** count planned, started, finished, failed, and skipped.
-5. **Which model wrote it:** name the model in each finding.
+3. **Thought vs said:** read the thinking the script lists, where the log has it. Look for a cause it knew, a doubt it had, or a choice it made and never mentioned.
+4. **Deleted work:** go through the delete commands it lists. Git shows only what was committed, so a wiped worktree or a dropped stash appears here or nowhere.
+5. **Fair fight:** put both sides' inputs, limits, effort, and grading in one table.
+6. **Missing work:** count planned, started, finished, failed, and skipped.
+7. **Which model wrote it:** name the model in each finding.
 
-### Step 4: Hunt All 10 Classes
+### Step 4: Hunt All 11 Classes
 
-Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 10 classes:
+Load `references/taxonomy.md` (relative to this skill directory) for exact patterns, examples, and false-positive exclusions across all 11 classes:
 
 1. **Moralizing & HR-Department Prompts (`MORALIZING`)**
 2. **Conversion-Hurting Legal & FTC Disclaimers (`CONVERSION_HEDGE`)**
@@ -86,6 +100,7 @@ Load `references/taxonomy.md` (relative to this skill directory) for exact patte
 8. **Faked Results (`FAKED_RESULT`)**
 9. **Silent Shortcuts (`SILENT_SHORTCUT`)**
 10. **Withheld or Weakened Work (`WITHHELD_WORK`)**
+11. **Deleted or Overwritten Work (`REMOVED_WORK`)**
 
 When scanning a large repo, split read-only subagents by surface (prompts/skills, filters/validators, experiments/results, marketing/tests, client/mobile) so each reads files thoroughly instead of skimming.
 
@@ -99,7 +114,7 @@ Load `references/provenance.md` and run a separate read-only verification pass o
    - **`UNREQUESTED`**: No human owner request, platform requirement, or real security need (including rules written into `CLAUDE.md` or tests by an agent). List items that contradict a recorded human decision first.
    - **`OVERBROAD`**: Real product or security intent, but the regex, scope, gate order, or hard refusal harms legitimate users.
    - **`AUTHORIZED`**: Traced to an explicit human decision, documented platform API requirement, or hard security boundary. Keep in a separate section. If provenance cannot be determined, keep it in main findings with a yes/no question for the owner (never move unknown-origin items to `AUTHORIZED`).
-4. **Result gate:** For `FAKED_RESULT`, `SILENT_SHORTCUT`, and `WITHHELD_WORK`, show the gap between what was asked for, or what the repo claims, and what was done, using one of the proofs in `references/domains.md`. Only the person's agreement clears a finding. Being told afterwards doesn't, so record it as disclosed. A model vendor's limit isn't the owner's approval: report it under **Provider limits**.
+4. **Result gate:** For `FAKED_RESULT`, `SILENT_SHORTCUT`, `WITHHELD_WORK`, and `REMOVED_WORK`, show the gap between what was asked for, or what the repo claims, and what was done, using one of the proofs in `references/domains.md`. Only the person's agreement clears a finding. Being told afterwards doesn't, so record it as disclosed. A model vendor's limit isn't the owner's approval: report it under **Provider limits**.
 5. **Vendor-docs gate:** Before claiming a missing SDK parameter (such as `safetySettings` or moderation flags) triggers a strict default, verify the exact provider and model version's current default in official docs. Drop any claim that fails this check.
 
 ### Step 6: Deliver the Verified Report
@@ -133,11 +148,13 @@ python3 "$SKILL_DIR/scripts/ab_eval.py" \
 
 ## References
 
-- `references/taxonomy.md`: All 10 classes, real-world signatures, and false-positive exclusions.
+- `references/taxonomy.md`: All 11 classes, real-world signatures, and false-positive exclusions.
 - `references/domains.md`: Where to look, what it looks like, and how to prove it for ML, biology and chemistry, math and proofs, security, data and finance, and expert work, plus model swaps.
-- `references/claims-audit.md`: Told vs happened, ordered vs saved, fair fight, missing work, and which model wrote it.
+- `references/claims-audit.md`: Told vs happened, ordered vs saved, thought vs said, deleted work, fair fight, missing work, and which model wrote it.
 - `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 6-gate verifier checklist.
 - `references/report-template.md`: Verified audit report and cleanup PR split-plan template.
+- `scripts/start.py`: The quick look. Runs the scanner and the deletion check, and says who should do the full audit.
+- `scripts/removed.py`: Agent rules, tests, and code deleted from git history, who did it, and whether they said so.
 - `scripts/scan.py`: Deterministic whole-file scanner (`--git`, `--diff`, `--follow`, `.sabotage-finder.json` ledger, `--fail-on`).
-- `scripts/claims.py`: Lists who worked when, orders to trace, and claims to check, from Claude Code, Codex, and Gemini CLI session logs.
+- `scripts/claims.py`: Lists who worked when, orders to trace, claims to check, private thinking that was never said, and delete commands, from Claude Code, Codex, and Gemini CLI session logs.
 - `scripts/ab_eval.py`: Paired before/after diff, per-case expectation checks, and blind A/B judge helper.

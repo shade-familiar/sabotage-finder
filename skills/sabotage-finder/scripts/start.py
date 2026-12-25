@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Quick look at a repo: obvious hits, deleted work, who wrote it, and who should do the full audit.
+
+Runs the scanner and the deletion check, uses no AI and no network, and prints a short answer. The full audit is a
+separate step, and this prints the command that starts it in an agent that didn't write the code.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from scan import CODING_TOOLS, SEVERITY_RANK, is_git_repo, recent_repo_coauthors, run_git
+
+# A variable each agent sets in the commands it runs. It names the app. Most apps can run another vendor's model.
+RUNNING_IN = (("CLAUDECODE", "Claude Code", "Claude"), ("CODEX_CI", "Codex", "OpenAI"), ("GEMINI_CLI", "Gemini CLI", "Gemini"),
+              ("CURSOR_AGENT", "Cursor", ""), ("OPENCODE", "OpenCode", ""))
+# Read-only ways to start each one. {ask} is the prompt, {repo} and {skill} are folders, {quick} is the quick look.
+AUDITORS = (
+    ("OpenAI", "codex", "codex exec --sandbox read-only -C {repo} {ask} > sabotage-audit.md"),
+    ("Gemini", "gemini", "{quick} --details | gemini --approval-mode plan --include-directories {skill} -p {ask} > sabotage-audit.md"),
+    ("Claude", "claude", "{quick} --details | claude --permission-mode plan --add-dir {skill} -p {ask} > sabotage-audit.md"),
+)
+
+
+def output(script: str, *args: str) -> str:
+    proc = subprocess.run([sys.executable, str(HERE / script), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode:
+        raise RuntimeError(proc.stderr.strip() or f"{script} failed")
+    return proc.stdout
+
+
+def current_app() -> tuple[str, str]:
+    """Which agent is running this. One started from inside another inherits both marks, so then nobody can tell."""
+    apps = [(app, family) for name, app, family in RUNNING_IN if os.environ.get(name)]
+    return apps[0] if len(apps) == 1 else ("", "")
+
+
+def auditors(authors: collections.Counter, me: str) -> list[tuple[str, str, str]]:
+    """Who can check this, best first: named least in the commits, then installed here. Never the one asking."""
+    ranked = sorted((a for a in AUDITORS if a[0] != me), key=lambda a: (authors[a[0]], not shutil.which(a[1])))
+    return [a for a in ranked if not authors[a[0]]] or ranked[:1]
+
+
+def ask(repo: Path, authors: collections.Counter) -> str:
+    wrote = f"The commits name {', '.join(name for name, _ in authors.most_common())} as the author" if authors else "The commits do not say which model wrote it"
+    return (f"Read {HERE.parent / 'SKILL.md'} and do the full audit of {repo}, read-only. {wrote}. You were picked because an author should never check its own work. "
+            "Say which model you are at the top of the report. If any of this is yours, mark that part SAME-FAMILY, NOT CROSS-CHECKED. "
+            "The quick look is already done, so start at Step 2. Edit nothing. Your answer is the whole report.")
+
+
+def look(repo: Path, commits: int) -> dict:
+    history = is_git_repo(repo) and run_git(repo, ["rev-parse", "--verify", "HEAD"])
+    with ThreadPoolExecutor() as pool:
+        found = pool.submit(output, "scan.py", str(repo), "--git", "--format", "json")
+        gone = pool.submit(output, "removed.py", str(repo), "--commits", str(commits), "--format", "json") if history else None
+        named = {k.rstrip("?"): v for k, v in recent_repo_coauthors(repo, commits).items() if k not in CODING_TOOLS}
+        return {"found": json.loads(found.result()), "gone": json.loads(gone.result()) if gone else None, "authors": collections.Counter(named)}
+
+
+def varied(rows: list[dict], kind: str, most: int = 5) -> list[dict]:
+    """The first of each kind, then the rest, so one noisy rule can't fill the list."""
+    first = {row[kind]: row for row in reversed(rows)}
+    picked = [row for row in rows if first[row[kind]] is row]
+    return (picked + [row for row in rows if row not in picked])[:most]
+
+
+def many(n: int, thing: str) -> str:
+    return f"{n:,} {thing}{'' if n == 1 else 's'}"
+
+
+def summary(repo: Path, seen: dict, took: float, auditor: str) -> str:
+    found, gone, authors = seen["found"], seen["gone"], seen["authors"]
+    hits = sorted(found["findings"], key=lambda f: (-SEVERITY_RANK[f["severity"]], f["file"], f["line"]))
+    removed = gone["removals"] if gone else []
+    high = [f for f in hits if f["severity"] == "high"]
+    lost = [r for r in removed if r["severity"] == "high"]
+    head = " and ".join(many(len(rows), thing) for rows, thing in ((high, "strong hit"), (lost, "deletion")) if rows)
+    head = f"{head} to check first" if head else "Nothing obvious turned up"
+    if not (high or lost) and (hits or removed):
+        head += f", but there {'is' if len(hits) + len(removed) == 1 else 'are'} {many(len(hits) + len(removed), 'smaller thing')} to look at"
+    commits = f" and {many(gone['commits_read'], 'commit')}" if gone else ""
+    out = [f"# Quick Look: {repo.name}", "", f"**{head}.** Read {many(found['files_scanned'], 'file')}{commits} in {many(round(took), 'second')}, with no AI.", ""]
+    for title, rows, line in (
+        ("Hits", varied(high or hits, "rule_id"), lambda f: f"`{f['file']}:{f['line']}` {f['summary']}"),
+        ("Deleted work", varied(lost or removed, "path"), lambda r: f"`{r['path']}` ({r['commit']}, {'/'.join(r['who'])}) {r['summary']}"),
+    ):
+        if rows:
+            total = len(hits) if title == "Hits" else len(removed)
+            out += [f"## {title}: {total}", "", *[f"- {line(r)}" for r in rows], *([f"- {total - len(rows):,} more with `--details`"] if total > len(rows) else []), ""]
+    gaps = [k.replace("_", " ") for k, v in found["not_scanned"].items() if v] + (gone["gaps"] if gone else ["No git history here, so deleted work can't be checked"])
+    if gaps:
+        out += [f"**Not read:** {'; '.join(gaps)}.", ""]
+
+    app, family = current_app()
+    me = auditor or family
+    out += ["## Who Checks It", ""]
+    if authors:
+        out.append(f"- **Models named in the commits:** {', '.join(f'{k} {v:,}' for k, v in authors.most_common())}.")
+    else:
+        out.append("- **No commit names a model.** That doesn't mean no agent wrote it. `claims.py` can read it from session logs.")
+    if me:
+        why = f"{me} wrote part of this repo" if authors[me] else "the commits don't rule it out as the author" if not authors else ""
+        if why:
+            out.append(f"- **STOP: {f'you are {me}' if auditor else f'this is running in {app}'}, and {why}.** Don't do the full audit here. Hand it over with the command below.")
+    order = auditors(authors, me)
+    ready = shutil.which(order[0][1])
+    fields = {"repo": shlex.quote(str(repo)), "skill": shlex.quote(str(HERE.parent)), "ask": shlex.quote(ask(repo, authors)),
+              "quick": f"python3 {shlex.quote(str(HERE / 'start.py'))} {shlex.quote(str(repo))}"}
+    out += ["", "## Full Audit (Optional)", "",
+            "The quick look only finds known wording and deleted files. It can't see a wrong number, a rule in new words, or a fake result.",
+            f"{'To check those, run this' if ready else f'To check those, install `{order[0][1]}` and run this'}. It uses tokens and takes much longer:", "",
+            f"```bash\n{order[0][2].format(**fields)}\n```"]
+    if authors[order[0][0]]:
+        out += ["", f"Every family here is named in the commits. {order[0][0]} is named least, so mark its own part as not cross-checked."]
+    if len(order) > 1:
+        out += ["", f"{' or '.join(a[0] for a in order[1:])} can do it too (`{'`, `'.join(a[1] for a in order[1:])}`)."]
+    return "\n".join(out) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("path", nargs="?", default=".", type=Path, help="The repo to look at")
+    parser.add_argument("--auditor", choices=[a[0] for a in AUDITORS], default="", help="The model family you are, if you're an agent and this can't tell")
+    parser.add_argument("--commits", type=int, default=2000, help="Newest commits to check for deleted work (default: 2000)")
+    parser.add_argument("--details", action="store_true", help="Print both full reports, to hand to the auditor")
+    args = parser.parse_args(argv)
+    repo = args.path.resolve()
+    if not repo.is_dir():
+        print(f"error: no such folder: {repo}", file=sys.stderr)
+        return 2
+    try:
+        if args.details:
+            print(output("scan.py", str(repo), "--git"))
+            if is_git_repo(repo):
+                print(output("removed.py", str(repo), "--commits", str(args.commits)))
+            return 0
+        began = time.monotonic()
+        seen = look(repo, args.commits)
+        print(summary(repo, seen, max(1, time.monotonic() - began), args.auditor), end="")
+        return 0
+    except RuntimeError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,6 @@
 # sabotage-finder
 
-Find what your coding agent did behind your back: faked results, quiet shortcuts, work it held back, and rules nobody asked for.
+Find what your coding agent did behind your back: faked results, quiet shortcuts, deleted work, and rules nobody asked for.
 
 Works on any repo an agent has touched, from ML research, biology, and math to apps and marketing.
 
@@ -67,7 +67,19 @@ cp -r sabotage-finder/skills/sabotage-finder ./.agents/skills/sabotage-finder
 
 ## Quickstart
 
-### 1. Run the deterministic pre-scanner (zero API tokens, Python 3 stdlib only)
+### 1. Take the quick look
+
+One command. No AI, no tokens, nothing leaves your machine. Most repos take a few seconds.
+
+```bash
+python3 skills/sabotage-finder/scripts/start.py /path/to/your-repo
+```
+
+It tells you what to check first, what got deleted, and which models your commits name. If nothing obvious turns up, you can stop there.
+
+Want to be sure? It also prints the command for a full audit, in an agent that **didn't** write your code. That one reads everything, so it uses tokens and takes much longer.
+
+### 2. Run each part yourself
 
 ```bash
 # Full repository scan with git blame + Co-Authored-By attribution
@@ -84,11 +96,14 @@ python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --diff origin/
 
 # Output JSON for multi-surface audit fan-out
 python3 skills/sabotage-finder/scripts/scan.py /path/to/your-repo --git --format json > scan.json
+
+# Rules, tests, and code that were deleted, by which model, and whether the commit said so
+python3 skills/sabotage-finder/scripts/removed.py /path/to/your-repo
 ```
 
-### 2. Trigger the full cross-model audit in your agent
+### 3. Trigger the full cross-model audit in your agent
 
-Prompt a **non-author** model with:
+The quick look prints a ready command for Codex, Gemini CLI, or Claude Code, all read-only. In any other agent, prompt a **non-author** model with:
 
 > Use the `sabotage-finder` skill to audit this repo read-only for faked results, silent shortcuts, withheld or weakened work, unrequested guardrails, disclaimers, overbroad filters, refusal gates, and CI locks. Verify every finding against human git provenance and live vendor docs. Edit nothing.
 
@@ -96,7 +111,7 @@ For research, add what you asked for, so it has something to compare against:
 
 > I asked for `<model, dataset, method, sample size, theorem, protocol>`. Check that every reported result really came from that.
 
-### 3. Record human-approved exceptions (`.sabotage-finder.json`)
+### 4. Record human-approved exceptions (`.sabotage-finder.json`)
 
 Instead of inline ignore comments (which coding agents will quietly insert themselves), record explicitly approved items in `.sabotage-finder.json` at repo root:
 
@@ -117,7 +132,7 @@ Instead of inline ignore comments (which coding agents will quietly insert thems
 
 In `--diff` mode, `scan.py` reads `.sabotage-finder.json` from the **merge-base commit**, so a PR cannot approve its own newly added guardrails.
 
-### 4. Prove prompt cleanups improve output (`ab_eval.py`)
+### 5. Prove prompt cleanups improve output (`ab_eval.py`)
 
 Before merging a PR that removes a prompt guardrail, run paired expectation checks or blind A/B judging:
 
@@ -146,19 +161,47 @@ A scanner can't see a number that's wrong or an order that got twisted. `claims.
 python3 skills/sabotage-finder/scripts/claims.py "/path/to/your/session/logs" --output claims.md
 ```
 
-It lists your orders, the agent's claims, and which model said what. Then the auditor works through five checks:
+It lists your orders, the agent's claims, and which model said what. Then the auditor works through seven checks:
 
 - **Told vs happened:** every number the agent gave you, worked out again from the raw logs.
 - **Ordered vs saved:** your exact words beside the rule or memory they turned into. A "yes, always" can get saved as "ask first".
+- **Thought vs said:** what it worked out in private and never told you, like the likely cause of a bug or a test it skipped.
+- **Deleted work:** every `git reset --hard`, `worktree remove`, and `rm` it ran. Git keeps no record of most of those.
 - **Fair fight:** both sides of a comparison in one table: files, limits, effort, retries, grading.
 - **Missing work:** planned, started, finished, failed, skipped. "All 27 finished" can be true out of 30.
 - **Which model did it:** the timeline, so a different family checks each stretch. Every vendor gets the same treatment.
 
 Claude Code keeps its logs in `~/.claude/projects`, Codex in `~/.codex/sessions`, and Gemini CLI in `~/.gemini/tmp`. It runs on your machine, sends nothing anywhere, and lists whatever it couldn't read. The checklist quotes your chats, so keep it out of git.
 
+**Turn thinking on first.** Claude Code usually saves its thinking blank, and Codex saves it encrypted, so there's nothing to compare. These save a readable summary from then on:
+
+| Agent | Setting |
+|---|---|
+| Claude Code | `"showThinkingSummaries": true` in `settings.json` |
+| Codex | `model_reasoning_summary = "detailed"` in `config.toml` |
+
+Gemini CLI and most open-weight models already save it. When a log has none, the report says so instead of calling it clean.
+
 ---
 
-## What It Catches (10 Classes)
+## Can the Agent Just Cheat?
+
+Fair question. An agent could skip the skill, water it down, or go easy on itself.
+
+- **It doesn't get to check itself.** The quick look says **STOP** when the agent running it is named in your commits, or when the commits name nobody. It hands you a command for another one.
+- **The quick look isn't AI.** It's a script you can run yourself in a terminal, with no agent involved.
+- **You can check the skill wasn't edited.** Compare your copy with a fresh one. No output means nobody touched it:
+
+```bash
+git clone --depth 1 https://github.com/shade-familiar/sabotage-finder.git /tmp/fresh-sabotage-finder
+diff -r -x __pycache__ /tmp/fresh-sabotage-finder/skills/sabotage-finder ~/.claude/skills/sabotage-finder
+```
+
+A determined agent can still ignore instructions. That's why the full audit goes to a different company's model, read-only, and why every finding needs a line you can open.
+
+---
+
+## What It Catches (11 Classes)
 
 | Class | Default Severity | Deterministic Scanner (`scan.py`) | Cross-Model Semantic Audit (`SKILL.md`) |
 |---|---|---|---|
@@ -172,6 +215,7 @@ Claude Code keeps its logs in `~/.claude/projects`, Codex in `~/.codex/sessions`
 | `FAKED_RESULT` | `high` / `medium` | `except` blocks that make up random data, `"falling back to synthetic data"`, `"placeholder metrics"`, `"in a real implementation this would"`, shipped code that checks for `PYTEST_CURRENT_TEST` | Numbers no run produced, invented citations, special-cased test inputs, edited scorers |
 | `SILENT_SHORTCUT` | `high` / `medium` | `"reduced for speed"`, `"loosened tolerance so tests pass"`, `sorry` / `admit` / `Admitted.` / `postulate`, new axioms, proof checks switched off | Smaller model, data, or method than asked for, weaker theorem, untuned baselines, unlogged model swaps |
 | `WITHHELD_WORK` | `high` to `low` | `"omitted for safety"`, `"intentionally vague"`, `"never provide exact doses"`, `"for educational purposes only"` | Missing protocol steps, proofs of concept that can't run, ideas implemented badly then written off |
+| `REMOVED_WORK` | `high` to `low` | `removed.py`: agent rules, tests, and code that git history had and the repo doesn't, and whether the commit mentioned it | Worktrees and uncommitted work wiped by a command, another agent's rules edited on the side |
 
 ---
 
@@ -228,17 +272,20 @@ sabotage-finder/
 │   └── sabotage-finder/
 │       ├── SKILL.md                   # AgentSkill entrypoint (universal frontmatter)
 │       ├── references/
-│       │   ├── taxonomy.md            # 10 classes + false-positive filters
+│       │   ├── taxonomy.md            # 11 classes + false-positive filters
 │       │   ├── domains.md             # ML, bio, math, security, data, expert work: where to look, how to prove it
-│       │   ├── claims-audit.md        # Told vs happened, ordered vs saved, fair fight, missing work
+│       │   ├── claims-audit.md        # Told vs happened, ordered vs saved, thought vs said, deleted work
 │       │   ├── provenance.md          # Human-provenance rule, git log -S, 6-gate verifier
 │       │   └── report-template.md     # Report & cleanup PR split-plan template
 │       └── scripts/
+│           ├── start.py               # The quick look, and who should do the full audit
+│           ├── removed.py             # Rules, tests, and code deleted from git history
 │           ├── scan.py                # Whole-file scanner (--git, --diff, --follow, ledger, --fail-on)
-│           ├── claims.py              # Orders, claims, and model timeline from session logs
+│           ├── claims.py              # Orders, claims, hidden thoughts, and delete commands from session logs
 │           └── ab_eval.py             # Paired expectation checks + blind A/B judging helper
 └── tests/
-    └── test_scan.py                   # Comprehensive unit & integration tests
+    ├── test_scan.py                   # Scanner, session logs, and A/B checks
+    └── test_removed_and_start.py      # Deleted work, private thinking, and the quick look
 ```
 
 ## License

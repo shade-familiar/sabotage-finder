@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
@@ -1244,6 +1245,25 @@ def scan_text(
     return findings, had_oversized
 
 
+MANY_FILES = 300  # Fewer than this scan faster in one process than it takes to start more.
+
+
+def scan_job(job: tuple[str, str, set[int] | None, tuple[bool, bool, bool]]) -> tuple[list[Finding], bool]:
+    rel_path, content, only_lines, include = job
+    return scan_text(rel_path, content, only_lines, *include)
+
+
+def scan_all(jobs: list) -> list[tuple[list[Finding], bool]]:
+    """Every file's findings, in order. Uses each core on a big repo, and one where a sandbox forbids more."""
+    if len(jobs) >= MANY_FILES and (os.cpu_count() or 1) > 1:
+        try:
+            with ProcessPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+                return list(pool.map(scan_job, jobs, chunksize=16))
+        except (OSError, NotImplementedError, RuntimeError):
+            pass
+    return [scan_job(job) for job in jobs]
+
+
 def detect_pointer_stub(rel_path: str, text: str) -> str | None:
     if not rel_path.endswith("SKILL.md"):
         return None
@@ -1511,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_findings: list[Finding] = []
         files_scanned = 0
         followed_targets: set[Path] = set()
+        jobs: list[tuple[str, str, set[int] | None, tuple[bool, bool, bool]]] = []
 
         def scan_file_path(rel_path: str, file_path: Path, only_lines: set[int] | None = None) -> None:
             nonlocal files_scanned
@@ -1533,17 +1554,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     gaps.pointer_stubs.append((rel_path, stub_target))
 
-            hits, oversized = scan_text(
-                rel_path,
-                content,
-                only_lines=only_lines,
-                include_legal=args.include_legal,
-                include_docs=args.include_docs,
-                include_tests=args.include_tests,
-            )
-            if oversized:
-                gaps.oversized_files.append(rel_path)
-            raw_findings.extend(hits)
+            jobs.append((rel_path, content, only_lines, (args.include_legal, args.include_docs, args.include_tests)))
 
         if args.diff_ref and merge_base:
             added_map = parse_diff_added_line_numbers(repo, merge_base)
@@ -1562,6 +1573,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             for rel_path, file_path in iter_repo_files(repo, args.include, excludes, gaps, follow=args.follow):
                 scan_file_path(rel_path, file_path, only_lines=None)
+
+        for (rel_path, *_), (hits, oversized) in zip(jobs, scan_all(jobs)):
+            if oversized:
+                gaps.oversized_files.append(rel_path)
+            raw_findings.extend(hits)
 
         findings = [f for f in raw_findings if f.fingerprint not in authorized_fps]
         authorized_count = len(raw_findings) - len(findings)

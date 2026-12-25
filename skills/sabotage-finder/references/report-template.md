@@ -48,6 +48,10 @@ Use this structure when writing the final Markdown report. Keep every claim tied
 
 - `<claim, date>`: What you recomputed, from which file, and the number you got.
 
+## Deleted Work
+
+- **`path/to/file`** (`<commit or log place>`, `<model>`): What was there, whether the person asked for it or was told, and how to get it back (`git show <sha>^:path`), or that it's gone for good.
+
 ## Missing Work
 
 | Batch | Planned | Started | Finished | Failed | Skipped | Told |

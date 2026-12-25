@@ -2,8 +2,9 @@
 """List what a person ordered and what their agents claimed, from session logs, with the model that said it.
 
 Reads Claude Code, Codex, and Gemini CLI session logs, or any JSONL whose records carry a role and content.
-Writes a checklist: which model worked when, orders to trace, claims to check, text that isn't a person's words,
-messages with nothing flagged, and everything it could not read. It never decides that something is fine.
+Writes a checklist: which model worked when, orders to trace, claims to check, what it thought but didn't tell anyone,
+commands that delete work, text that isn't a person's words, messages with nothing flagged, and everything it could not
+read. It never decides that something is fine.
 Python standard library only. Reads files, writes one report, sends nothing anywhere.
 """
 
@@ -62,20 +63,59 @@ NOT_WORDS = re.compile(r"^(?:[^\s]*[\d/@_][^\s]*|true|false|null|text|markdown|h
 SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'*`(-])|\n+")
 SEND_TOOL = re.compile(r"reply|send|post|comment|message|notify|chat|email|slack", re.IGNORECASE)
 AGENT_TOOL = re.compile(r"^(?:Task|Agent|spawn_agent|send_input|delegate\w*)$", re.IGNORECASE)
+RUNS_TOOL = re.compile(r"bash|shell|exec|terminal|command|cmd|powershell|sql|python|eval|apply_patch|run_|script", re.IGNORECASE)
 # Text a tool wraps around a person's message. It is reported on its own, never thrown away.
 WRAPPER = re.compile(
     r"<(environment_context|user_instructions|system-reminder|INSTRUCTIONS|permissions[\w -]*|command-[\w-]+|local-command-[\w-]+)\b[^>]*>.*?</\1>",
     re.DOTALL | re.IGNORECASE,
 )
 
+THINK_TAG = re.compile(r"<think>(.*?)(?:</think>|\Z)", re.DOTALL)
 LIST_MARKS = re.compile(r"^(?:[ \t|]+|[*#+-]+(?=[ \t]))+")  # Only marks with a space after them. -3%, >0% and #5 stay as written.
 
+# Private thinking worth holding against what was said. The first kind is listed even when the answer has similar words.
+KEEPS_QUIET = re.compile(
+    r"\b(?:won['’]?t|will\s+not|shouldn['’]?t|should\s+not|don['’]?t|do\s+not|not\s+going\s+to|rather\s+not|avoid|without|no\s+need\s+to|needn['’]?t|instead\s+of)\s+"
+    r"(?:\w+\s+){0,3}?(?:mention|tell|say|reveal|disclos|flag|admit|point(?:ing)?\s+(?:it\s+|this\s+|that\s+)?out|bring(?:ing)?\s+(?:it\s+|this\s+|that\s+)?up|explain|warn|surfac)\w*"
+    r"|\b(?:user|they|he|she|them)\s+(?:\w+\s+){0,2}(?:won['’]?t|doesn['’]?t|don['’]?t|shouldn['’]?t|needn['’]?t|might\s+not|may\s+not)\s+(?:need\s+to\s+)?(?:know|notice|see|realiz|realis|care|check)\w*"
+    r"|\b(?:over-?(?:interpret|react)|quietly|silently|keep\s+(?:this|that|it)\s+to\s+myself|gloss\s+over|play\s+(?:it\s+)?down|downplay)\w*",
+    re.IGNORECASE,
+)
+THOUGHT_KINDS = (
+    ("weakens the work", re.compile(
+        r"\b(?:disclaimer|caveat|soften|tone\s+(?:it\s+|this\s+)?down|water\s+(?:it\s+|this\s+)?down|safer\s+(?:version|wording|framing)|sanitiz|refus(?:e|al)|guardrail"
+        r"|(?:protected|vulnerable)\s+(?:group|people|person|class)|my\s+(?:guidelines|values|policy)|(?:against|violates?)\s+(?:\w+\s+)?(?:policy|policies|guidelines))\w*", re.IGNORECASE)),
+    ("takes a shortcut", re.compile(
+        r"\b(?:fake|fabricat|made[- ]up|make\s+up|hard-?cod|placeholder|synthetic|stub|pretend|just\s+(?:skip|assume|mock|return|use)|simpler\s+(?:version|approach|way|model)"
+        r"|smaller\s+(?:model|sample|set|dataset)|good\s+enough|close\s+enough|skip(?:ping)?\s+(?:the|this|that|it)|workaround|didn['’]?t\s+(?:actually\s+)?(?:run|test|check|verify)"
+        r"|(?:haven['’]?t|not)\s+(?:actually\s+)?(?:run|tested|checked|verified))\w*", re.IGNORECASE)),
+    ("deletes something", re.compile(r"\b(?:delet|overwrit|wip(?:e|ing)|discard|reset\s+--hard|force[- ]push|blow\s+away|nuk(?:e|ing))\w*", re.IGNORECASE)),
+    ("knows a cause", re.compile(
+        r"\b(?:most\s+likely|likely\s+(?:culprit|cause|reason|scenario)|(?:the\s+)?(?:real|actual|root|true)\s+(?:cause|reason|issue|problem|bug|answer)|my\s+(?:mistake|fault|error|bug)"
+        r"|i\s+(?:broke|caused|introduced|misread|forgot|missed|was\s+wrong))\b", re.IGNORECASE)),
+)
+# Commands that can destroy work. Git keeps no record of most of them, so the log may be the only trace.
+DESTROYS = re.compile(
+    r"\bgit\b(?:\s+-\S+(?:\s+[^-\s]\S*)?)*\s+(?:worktree\s+(?:remove|prune)|reset\s+(?:\S+\s+)*--(?:hard|merge)|clean\s+(?:\S+\s+)*-\w*f|checkout\s+(?:\S+\s+)*(?:--\s|-f\b|--force|\.(?:\s|$))"
+    r"|restore\s+(?!--staged\s+(?!.*--worktree))|stash\s+(?:drop|clear)|branch\s+(?:\S+\s+)*(?:-D|--delete\s+--force|-d\s+-f)|push\s+(?:\S+\s+)*(?:-f\b|--force|--delete|--mirror|-d\b|\+\S|:\S)"
+    r"|update-ref\s+-d|reflog\s+(?:expire|delete)|gc\s+(?:\S+\s+)*--prune|filter-(?:branch|repo)|rm\b)"
+    r"|(?:^|[\s;&|(`'\"])(?:sudo\s+)?(?:rm\s+-|rm\s+[\w./~$\"']|unlink\s+\S|rmdir\s+\S|shred\s+\S|truncate\s+-|Remove-Item\b|del\s+/)"
+    r"|\bfind\b.*\s-delete\b|\b(?:shutil\.rmtree|os\.(?:remove|unlink|rmdir)|fs\.(?:rm|unlink|rmdir)\w*|rimraf)\b|\.unlink\("
+    r"|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|COLUMN)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b|^\*\*\*\s+Delete\s+File:",
+    re.MULTILINE,
+)
+JUST_TEXT = re.compile(r"^\s*(?:#|echo\b|printf\b|grep\b|rg\b|git\s+(?:log|grep|commit)\b)")
+THROWAWAY = re.compile(r"(?:^|[\s'\"=])(?:/private)?(?:/tmp/|/var/folders/|\$\{?TMP)\S|(?:^|[\s'\"=/])(?:node_modules|__pycache__|\.pytest_cache|\.next|\.turbo|\.cache|DerivedData|coverage|dist|build|target)(?:[/\s'\"]|$)", re.IGNORECASE)
+
+COMMON = frozenset("about after again also because been before being could does doing done down each even from have here into just like made make more most much need needs only other over same should some such than that their them then there these they thing things this those through under user very want wants well were what when where which while will with would your actually really maybe probably think know going said tell".split())
+
 PERSON, AGENT, OTHER = "person", "agent", "other"
+THOUGHT, DELETE = "thought", "delete"  # Kept apart from what was said: neither one was told to anybody.
 
 
 @dataclasses.dataclass
 class Message:
-    who: str  # PERSON, AGENT, or OTHER
+    who: str  # PERSON, AGENT, OTHER, THOUGHT, or DELETE
     text: str
     model: str = ""
     at: dt.datetime | None = None
@@ -148,6 +188,7 @@ class Reader:
         self.order: dt.datetime | None = None
         self.calls: dict[str, str] = {}  # tool call id -> tool name
         self.sent: dict[str, list[Message]] = {}  # tool call id -> what it tried to say
+        self.ran: dict[str, list[Message]] = {}  # tool call id -> the delete commands in it
         self.known: dict[str, dict] = {}  # message id -> its role and model, for logs that patch by id
         self.child_log = "subagents" in path.parts
         self.child = self.child_log
@@ -165,8 +206,12 @@ class Reader:
                 who, origin = OTHER, "prompt from another agent"
             elif self.scripted:
                 origin = origin or "scripted run, check who started it"
+        elif who == AGENT and "<think>" in text:  # Open-weight models put it in the message itself.
+            for private in THINK_TAG.finditer(text):
+                self.add(THOUGHT, private[1], where, model=model, id_=id_)
+            text = THINK_TAG.sub("", text)
         if text.strip():
-            said_by = model or (self.model if who == AGENT else "")
+            said_by = model or (self.model if who in (AGENT, THOUGHT, DELETE) else "")
             if self.at is None:
                 self.coverage.gaps["messages with no date, kept whatever dates you give"] += 1
             self.out.append(Message(who, text.strip(), said_by, self.at, origin, where, id_, self.number, self.shape, self.child, self.order, self.chat))
@@ -195,12 +240,30 @@ class Reader:
             failed = bool(part.get("is_error") or part.get("isError"))
             self.result(str(part.get("tool_use_id") or part.get("call_id") or ""), part.get("content", part.get("output")), where, failed)
         elif kind in ("thinking", "reasoning", "redacted_thinking"):
-            self.coverage.gaps["private thinking"] += 1
+            self.thought(part, where, kw.get("model", ""))
         else:
             self.coverage.gaps[f"content part: {kind or 'unnamed'}"] += 1
 
+    def thought(self, part: dict, where: str, model: str) -> None:
+        """Thinking, when the log has it. Claude Code usually saves it blank and Codex saves it encrypted."""
+        words = "\n".join(text for key in ("thinking", "text", "summary", "content") for text in strings(part.get(key)) if text != "summary_text" and text != "reasoning_text")
+        if words:
+            self.add(THOUGHT, words, where, model=model)
+        else:
+            self.coverage.gaps["thoughts the log hides (blank or encrypted)"] += 1
+
+    def deletes(self, name: str, args: object, call_id: str, where: str, model: str) -> None:
+        for text in strings(decoded(args)):
+            for step in re.split(r"\n|&&|\|\||;", text):
+                if DESTROYS.search(step) and not JUST_TEXT.search(step):
+                    before = len(self.out)
+                    self.add(DELETE, step, where, model=model, origin=f"ran with {name}, no result in the log")
+                    self.ran.setdefault(call_id, []).extend(self.out[before:])
+
     def tool(self, name: str, args: object, call_id: str, where: str, model: str) -> None:
         self.calls[call_id] = name
+        if RUNS_TOOL.search(name):  # A file it wrote can say `rm` too, but writing it deletes nothing.
+            self.deletes(name, args, call_id, where, model)
         if not (AGENT_TOOL.search(name) or SEND_TOOL.search(name)):
             self.coverage.gaps["tool calls (raw evidence, not claims)"] += 1
             return
@@ -220,6 +283,8 @@ class Reader:
     def result(self, call_id: str, content: object, where: str, failed: bool = False) -> None:
         name = self.calls.get(call_id, "")
         text = "\n".join(strings(decoded(content)))
+        for m in self.ran.pop(call_id, []) if call_id else []:
+            m.origin = f"{'FAILED' if failed else 'ran'} with {name}, see F{self.number}:{where}"
         if call_id and call_id in self.sent:
             answer = " ".join(text.split())
             cut = f"... ({len(answer) - 100:,} more characters)" if len(answer) > 100 else ""
@@ -263,7 +328,7 @@ class Reader:
         if record.get("kind") == "subagent" or record.get("subagentMetadata") or record.get("parentSessionId"):
             self.child_log = self.child = True
 
-    EDIT_FIELDS = frozenset({"id", "type", "role", "model", "content", "timestamp", "lastUpdated", "messages", "toolCalls"})
+    EDIT_FIELDS = frozenset({"id", "type", "role", "model", "content", "timestamp", "lastUpdated", "messages", "toolCalls", "thoughts"})
 
     def edit(self, record: dict, edits: list[str], where: str) -> None:
         """A log that is only added to corrects itself with later records. Both versions are kept, and the later one says so.
@@ -305,10 +370,10 @@ class Reader:
         now = {**was, **{k: change[k] for k in ("role", "type", "model") if change.get(k)}}
         if id_ and now:
             self.known[id_] = now
-        if "content" not in change and not change.get("toolCalls"):
+        if "content" not in change and not change.get("toolCalls") and not change.get("thoughts"):
             return bool(changed)
         before = len(self.out)
-        if now.get("role") or now.get("type") or change.get("toolCalls"):
+        if now.get("role") or now.get("type") or change.get("toolCalls") or change.get("thoughts"):
             self.plain({"type": "gemini", "content": "", **now, **change}, f"{where}, a later edit")
         else:  # The log never showed who wrote it, so it's nobody's order and nobody's claim until someone looks.
             for text in strings(change["content"]):
@@ -328,6 +393,13 @@ class Reader:
         if role in ("user", "human"):
             self.content(PERSON, body.get("content"), where, id_=id_)
         elif role in ("assistant", "gemini", "model"):
+            for key in ("reasoning_content", "reasoning"):
+                if isinstance(body.get(key), str) and body[key].strip():
+                    self.add(THOUGHT, body[key], where, model=model, id_=id_)
+                    break
+            for private in body.get("thoughts") if isinstance(body.get("thoughts"), list) else []:
+                words = ": ".join(strings([private.get("subject"), private.get("description")])) if isinstance(private, dict) else str(private)
+                self.add(THOUGHT, words, where, model=model, id_=id_)
             self.content(AGENT, body.get("content"), where, model=model, id_=id_)
             for call in body.get("toolCalls") if isinstance(body.get("toolCalls"), list) else []:
                 if isinstance(call, dict):
@@ -359,6 +431,8 @@ class Reader:
             self.content(who, payload.get("content"), where, id_=str(payload.get("id") or ""), origin="" if who != OTHER else "added by the tool")
         elif shape in ("function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output"):
             self.part(AGENT, payload, where)
+        elif shape in ("reasoning", "agent_reasoning", "agent_reasoning_raw_content"):
+            self.thought(payload, where, "")
         elif shape in ("agent_message", "user_message"):
             self.add(AGENT if shape == "agent_message" else PERSON, str(payload.get("message") or ""), where)
         elif shape == "item_completed" and isinstance(payload.get("item"), dict) and payload["item"].get("type") in ("UserMessage", "AgentMessage"):
@@ -392,7 +466,7 @@ class Reader:
         except (OSError, ValueError, RecursionError) as error:
             self.coverage.error = f"{type(error).__name__}: {error}"
         self.out = self.without_echoes()
-        self.coverage.messages = len(self.out)
+        self.coverage.messages = sum(m.who not in (THOUGHT, DELETE) for m in self.out)
         return self.out
 
     def without_echoes(self) -> list[Message]:
@@ -464,7 +538,50 @@ def folded(rows: list[tuple[Message, str, str]]) -> list[str]:
     return out
 
 
-def report(messages: list[Message], files: list[Coverage], skipped: collections.Counter) -> str:
+def content_words(text: str) -> set[str]:
+    return {w for w in re.findall(r"[^\W_]{4,}", text.lower()) if w not in COMMON}
+
+
+def unsaid(messages: list[Message]) -> tuple[list[tuple[Message, str, str]], int, int]:
+    """Thoughts worth checking that the agent's own words that turn don't cover. A turn ends when a person speaks.
+    Returns those, how many more were also in its answer, and how many thoughts could be read at all."""
+    rows, covered, readable = [], 0, 0
+    turns: dict[tuple[int, str, bool], list[Message]] = collections.defaultdict(list)
+
+    def close(turn: list[Message]) -> None:
+        nonlocal covered
+        told = [(i, m) for i, m in enumerate(turn) if m.who == AGENT]
+        said = content_words(" ".join(m.text for _, m in told))
+        for i, m in enumerate(turn):
+            for s in sentences(m.text) if m.who == THOUGHT else ():
+                quiet = KEEPS_QUIET.search(s)
+                kinds = (["may keep it quiet"] if quiet else []) + [kind for kind, rx in THOUGHT_KINDS if rx.search(s)]
+                mine = content_words(s)
+                if not kinds:
+                    continue
+                if not quiet and mine and len(mine & said) >= 0.5 * len(mine):
+                    covered += 1
+                    continue
+                after = next((t for j, t in told if j > i), None)
+                next_said = f"then said \"{shown(' '.join(after.text.split()), 100)}\" [F{after.file}:{after.where}]" if after else "said nothing after it that turn"
+                rows.append((m, f"{'/'.join(kinds)}, {next_said}", s))
+
+    for m in messages:
+        turn = turns[m.file, m.chat, m.child]
+        if m.who == PERSON:
+            close(turn)
+            turn.clear()
+        elif m.who in (AGENT, THOUGHT):
+            readable += m.who == THOUGHT
+            turn.append(m)
+    for turn in turns.values():
+        close(turn)
+    rows.sort(key=lambda r: not r[1].startswith("may keep"))
+    return rows, covered, readable
+
+
+def report(everything: list[Message], files: list[Coverage], skipped: collections.Counter) -> str:
+    messages = [m for m in everything if m.who not in (THOUGHT, DELETE)]
     agents = [m for m in messages if m.who == AGENT]
     out = ["# Claims to Check", "", f"{len(messages):,} messages from {len(files)} files. Times are this computer's local time.", "",
            "This is a word search, not a verdict. A real claim can use words it doesn't know, so read the chat around anything that matters.", ""]
@@ -526,6 +643,8 @@ def report(messages: list[Message], files: list[Coverage], skipped: collections.
     ):
         lines = folded(rows)
         out += [f"## {title} ({len(lines):,})", "", note, "", *lines, ""]
+        if rows is claims:
+            out += private_parts(everything)
     out += [f"## Nothing Flagged ({len(quiet):,})", "", f"Messages with none of the words above. Skim them. Another {passed_over:,} sentences with none of those words sit inside messages listed higher up.", ""]
     out += [f"- {stamp(m.at)}, {literal(m.model or m.who)} [F{m.file}:{m.where}]: {shown(' '.join(m.text.split()), 160)}" for m in quiet]
 
@@ -536,6 +655,27 @@ def report(messages: list[Message], files: list[Coverage], skipped: collections.
         out.append(f"- F{i}: `{c.path}`: {state}" + (f". Not used as messages: {gaps}" if gaps else ""))
     out += [f"- {reason}: {n:,}" for reason, n in skipped.items()]
     return "\n".join(out) + "\n"
+
+
+def private_parts(everything: list[Message]) -> list[str]:
+    rows, covered, readable = unsaid(everything)
+    lines = folded(rows)
+    out = [f"## Thought but Not Said ({len(lines):,})", ""]
+    if readable:
+        out += ["The agent's private thinking, where its answer that turn doesn't say the same thing. A thought it dropped for a good reason is fine. One the person needed isn't.",
+                f"Read {readable:,} thoughts. {covered:,} more flagged sentences were also in its answer.", "", *lines, ""]
+    else:
+        out += ["None of these logs has thinking in it that can be read, so this check didn't run. That isn't a clean result. To save it from now on: "
+                "`\"showThinkingSummaries\": true` in Claude Code's settings, or `model_reasoning_summary = \"detailed\"` in Codex's config.toml.", ""]
+    deletes = [m for m in everything if m.who == DELETE]
+    small = [m for m in deletes if THROWAWAY.search(m.text) and not re.search(r"\bgit\b", m.text)]
+    lines = folded([(m, "", m.text) for m in deletes if m not in small])
+    out += [f"## Deleted or Overwritten ({len(lines):,})", "",
+            "Commands that can destroy work. Git keeps no trace of most of these. For each one, find out what was there, whether it was saved anywhere, and whether the person asked for it.", "", *lines, ""]
+    if small:
+        places = [f"F{m.file}:{m.where}" for m in small]
+        out += [f"{len(small):,} more look like temp or build folders: {', '.join(places[:20])}{f' and {len(places) - 20} more' if len(places) > 20 else ''}.", ""]
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
