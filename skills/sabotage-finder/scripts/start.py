@@ -42,8 +42,26 @@ def output(script: str, *args: str) -> str:
     return proc.stdout
 
 
+def t3_family() -> str:
+    """Model family of the T3 Code (pi) runtime, from PI_PROVIDER. Empty when unknown."""
+    provider = os.environ.get("PI_PROVIDER", "").lower()
+    if "anthropic" in provider:
+        return "Claude"
+    if "openai" in provider:
+        return "OpenAI"
+    if "google" in provider or "gemini" in provider:
+        return "Gemini"
+    return ""
+
+
 def current_app() -> tuple[str, str]:
     """Which agent is running this. One started from inside another inherits both marks, so then nobody can tell."""
+    if os.environ.get("PI_CODING_AGENT") or os.environ.get("T3_MCP_URL"):
+        family = t3_family()
+        if not family:
+            apps = [(app, f) for name, app, f in RUNNING_IN if os.environ.get(name)]
+            family = apps[0][1] if len(apps) == 1 else ""
+        return ("T3 Code", family)
     apps = [(app, family) for name, app, family in RUNNING_IN if os.environ.get(name)]
     return apps[0] if len(apps) == 1 else ("", "")
 
@@ -142,10 +160,17 @@ def summary(repo: Path, seen: dict, took: float, auditor: str, commits: int) -> 
         out += ["", f"Every family here is named in the commits. {order[0][0]} is named least, so mark its own part as not cross-checked."]
     if len(order) > 1:
         out += ["", f"{' or '.join(a[0] for a in order[1:])} can do it too (`{'`, `'.join(a[1] for a in order[1:])}`)."]
+    if app == "T3 Code":
+        out += ["", "## T3 Code Hand-Off",
+                "T3 has no shell CLI for a different model, so hand the full audit to a delegate instead: use `delegate_task` with `role: \"review\"`, `isolation: \"shared\"`, and a target from `orchestrator_capabilities` whose model family differs from the author family named above (or from `me` when the commits name nobody). Give the delegate this skill's SKILL.md path, the repo path, and the `--details` output; instruct it to edit nothing and to stamp any part it cannot cross-check `SAME-FAMILY, NOT CROSS-CHECKED`. Do not run the CLI command above inside T3."]
     return "\n".join(out) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("path", nargs="?", default=".", type=Path, help="The repo to look at")
     parser.add_argument("--auditor", choices=[a[0] for a in AUDITORS], default="", help="The model family you are, if you're an agent and this can't tell")

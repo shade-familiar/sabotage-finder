@@ -39,8 +39,10 @@ git show --no-patch --format=fuller <introducing-sha>
 # Also check current line blame (ignoring whitespace/moves)
 git blame -w -M -L <start>,<end> -- <path>
 
-# If GitHub CLI is available, inspect the originating PR title, body, and human comments
-gh pr list --search "<introducing-sha>" --state merged --json number,title,body,author
+# If the forge CLI is available, inspect the originating PR title, body, and human comments
+# (GitHub: gh pr list --search "<introducing-sha>" --state merged --json number,title,body,author)
+# On a self-hosted dev-git host there is no PR API: read the merge commit message and
+git log --oneline <introducing-sha>^..<introducing-sha> --format=fuller
 ```
 
 Look for these telltale agent-insertion patterns:

@@ -296,6 +296,10 @@ def score_verdicts(verdicts_path: Path, key_path: Path) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(description="Paired A/B diff, expectation checks, and blind judging helper.")
     parser.add_argument("--before", help="JSONL file of baseline outputs")
     parser.add_argument("--after", help="JSONL file of candidate outputs")

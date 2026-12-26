@@ -729,6 +729,10 @@ def private_parts(everything: list[Message]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="+", type=Path, help="Session logs (.jsonl or .json), or folders of them")
     parser.add_argument("--since", help="Only messages from this local date or date and time on. The report says how many it left out")

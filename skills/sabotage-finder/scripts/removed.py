@@ -427,6 +427,10 @@ def markdown(repo: Path, report: Report, most: int) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("path", nargs="?", default=".", type=Path, help="Path to the git repository")
     parser.add_argument("--commits", type=int, default=2000, help="Newest commits to read (default: 2000)")
