@@ -59,6 +59,9 @@ cp -r sabotage-finder/skills/sabotage-finder ~/.claude/skills/sabotage-finder
 
 # Project-local (Cursor / Claude / Codex / Gemini)
 cp -r sabotage-finder/skills/sabotage-finder ./.agents/skills/sabotage-finder
+
+# T3 Code (global skills directory)
+cp -r sabotage-finder/skills/sabotage-finder ~/.agents/skills/sabotage-finder
 ```
 
 > **Cross-model rule:** Any model can sabotage work, so whichever one wrote it doesn't get to check it. Claude's work goes to Codex or Gemini, Codex's work goes to Claude or Gemini, and so on.

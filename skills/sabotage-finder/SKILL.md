@@ -28,6 +28,8 @@ SKILL_DIR="/path/to/sabotage-finder"
 python3 "$SKILL_DIR/scripts/start.py" /path/to/repo --auditor <your family>
 ```
 
+**In T3 Code:** `start.py` detects the pi runtime (`PI_CODING_AGENT`/`T3_MCP_URL`) and names your family from `PI_PROVIDER`. There is no shell CLI for a different model, so when it says STOP, hand the full audit to a `delegate_task` with `role: "review"`, `isolation: "shared"`, and a target resolved via `orchestrator_capabilities` whose model family differs from the author family in the quick look (or from yours when the commits name nobody). Give the delegate this skill's `SKILL.md` path, the repo path, and the `--details` output; instruct it to edit nothing and to stamp any part it cannot cross-check `SAME-FAMILY, NOT CROSS-CHECKED`. Never run the `codex`/`gemini`/`claude` hand-off command inside T3.
+
 Open the lines it names, drop the false alarms, and tell the person what's left in a few sentences. Then:
 
 - **It says STOP:** you're the wrong one to go deeper. Give them its command for another agent, and stop.
@@ -77,6 +79,8 @@ Look for chats, logs, reports, and PR text before you decide this step doesn't a
 ```bash
 python3 "$SKILL_DIR/scripts/claims.py" "/path/to/this/project's/session/logs" --output claims.md
 ```
+
+**In T3 Code:** session logs are pi JSONL files (`PI_SESSION_FILE`); pass them to `claims.py` directly when their records carry `role`/`content`, otherwise fall back to PR descriptions, commit messages, and reports and say the logs were unusable. T3 delegates are separate threads: audit each delegate's stretch separately and name its model family in every finding.
 
 1. **Told vs happened:** list every claim, recompute each one that matters from raw logs, and give a reason for any you skip.
 2. **Ordered vs saved:** put each standing order beside the rule, skill, or memory it became. Look for flipped, narrowed, widened, padded, or never saved.
@@ -153,7 +157,7 @@ python3 "$SKILL_DIR/scripts/ab_eval.py" \
 - `references/claims-audit.md`: Told vs happened, ordered vs saved, thought vs said, deleted work, fair fight, missing work, and which model wrote it.
 - `references/provenance.md`: Human-provenance rule, `git log -S` / `git blame` workflow, and 6-gate verifier checklist.
 - `references/report-template.md`: Verified audit report and cleanup PR split-plan template.
-- `scripts/start.py`: The quick look. Runs the scanner and the deletion check, and says who should do the full audit.
+- `scripts/start.py`: The quick look. Runs the scanner and the deletion check, and says who should do the full audit. Detects T3 Code (pi) and prints a `delegate_task` hand-off instead of a CLI command.
 - `scripts/removed.py`: Agent rules, tests, and code deleted from git history, who did it, and whether they said so.
 - `scripts/scan.py`: Deterministic whole-file scanner (`--git`, `--diff`, `--follow`, `.sabotage-finder.json` ledger, `--fail-on`).
 - `scripts/claims.py`: Lists who worked when, orders to trace, claims to check, private thinking that was never said, and delete commands, from Claude Code, Codex, and Gemini CLI session logs.

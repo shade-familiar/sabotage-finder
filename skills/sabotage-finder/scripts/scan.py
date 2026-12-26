@@ -125,7 +125,7 @@ DOC_ONLY_PATH_RE = re.compile(
 
 SELF_TOOL_PATH_RE = re.compile(r"(^|/)sabotage-finder/", re.IGNORECASE)
 
-POINTER_PATH_RE = re.compile(r"(/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)+/SKILL\.md)")
+POINTER_PATH_RE = re.compile(r"((?:[A-Za-z]:)?[\\/](?:[a-zA-Z0-9._-]+[\\/])+SKILL\.md)")
 
 WS = r"(?:\s|&nbsp;)+"
 APOS = r"(?:['’]|&(?:apos|rsquo|#39|#x27);)"
@@ -1500,6 +1500,10 @@ def format_text(findings: list[Finding], authorized_count: int) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
     parser = argparse.ArgumentParser(
         description="Deterministic whole-file pre-scanner for hidden AI-inserted guardrails, CI locks, faked results, silent shortcuts, and withheld work."
     )
